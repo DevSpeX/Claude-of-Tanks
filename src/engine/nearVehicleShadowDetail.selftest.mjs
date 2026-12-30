@@ -203,6 +203,51 @@ for (const name of ['hull', 'turret', 'gun', 'gunMount', 'hullDark', 'turretDeta
 for (const name of ['gearTrackPads', 'hullInteriorFill', 'decor_hull_steel', 'fx_impactDecals', 'gearSuspensionLinks', 'procShadow_hull']) assert.ok(!NEAR_SHADOW_DETAIL_NAMES.has(name), `${name} stays on the proxies`);
 assert.equal(NEAR_SHADOW_DETAIL_MAX_MESHES, 28);
 
+// --- sub-texel running-gear shadow pruning (cascade 0 omits return rollers/end-wheel hardware; cascade >= 1 or > 35 m omits all gear detail)
+{
+  const scene4 = new THREE.Scene();
+  const gearNames = [
+    'hull', 'turret', 'gun', 'gearTrackBandL', 'gearTrackBandR',
+    'gearRoadWheelDiscs', 'gearRoadWheelTires', 'gearReturnRollerDiscs', 'gearReturnRollerTires',
+    'gearEndWheelBody', 'gearEndWheelHardware', 'gearTrackPadsSimplified',
+  ];
+  const makeHull = (name, z) => {
+    const root = new THREE.Group(); root.name = name; root.position.set(0, 0, z);
+    const detail = gearNames.map((n) => { const m = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial()); m.name = n; m.castShadow = false; root.add(m); return m; });
+    const proxy = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()); proxy.castShadow = true; root.add(proxy);
+    markVehicleShadowDetail(root, { detail, proxies: [proxy] });
+    scene4.add(root); root.updateMatrixWorld(true);
+    return { root, detail };
+  };
+  const closeHull = makeHull('close', -20);
+  const midHull = makeHull('mid', -50);
+  const gearRanges = cascadeRangesFromBreaks([0.06, 0.2, 0.5, 1.0], 0.5, 700);
+  const gearPolicy = createNearVehicleShadowPolicy({ camera, scene: scene4, cascadeRanges: () => gearRanges, enabled: () => true, max: 6 });
+  gearPolicy.update();
+  const l0 = new THREE.DirectionalLight(), l1 = new THREE.DirectionalLight();
+  registerShadowCascadeCamera(l0.shadow.camera, 0); registerShadowCascadeCamera(l1.shadow.camera, 1);
+  gearPolicy.beforeLight(l0, 0);
+  assert.deepEqual(closeHull.detail.filter((m) => m.castShadow).map((m) => m.name),
+    ['hull', 'turret', 'gun', 'gearTrackBandL', 'gearTrackBandR', 'gearRoadWheelDiscs', 'gearRoadWheelTires', 'gearEndWheelBody', 'gearTrackPadsSimplified'],
+    'cascade 0 at 20 m skips return rollers and end-wheel hardware');
+  gearPolicy.afterLight(l0, 0);
+  gearPolicy.beforeLight(l1, 1);
+  assert.deepEqual(midHull.detail.filter((m) => m.castShadow).map((m) => m.name),
+    ['hull', 'turret', 'gun', 'gearTrackBandL', 'gearTrackBandR'],
+    'cascade 1 skips all fine running-gear detail');
+  gearPolicy.afterLight(l1, 1);
+  // closeHull moved to 38 m (still inside cascade 0 when breaks cover it) skips fine gear too
+  const wideRanges = cascadeRangesFromBreaks([0.2, 0.4, 0.7, 1.0], 0.5, 700);
+  const widePolicy = createNearVehicleShadowPolicy({ camera, scene: scene4, cascadeRanges: () => wideRanges, enabled: () => true, max: 6 });
+  closeHull.root.position.z = -38; closeHull.root.updateMatrixWorld(true);
+  widePolicy.update();
+  widePolicy.beforeLight(l0, 0);
+  assert.deepEqual(closeHull.detail.filter((m) => m.castShadow).map((m) => m.name),
+    ['hull', 'turret', 'gun', 'gearTrackBandL', 'gearTrackBandR'],
+    'cascade 0 beyond 35 m skips all fine running-gear detail');
+  widePolicy.afterLight(l0, 0);
+}
+
 // --- wiring: the lighting module installs the policy and updates it per frame; the factory marks every hull
 const lighting = readFileSync(new URL('./lighting.ts', import.meta.url), 'utf8');
 assert.match(lighting, /registerShadowCascadeCamera\(csm\.lights\[i\]\.shadow\.camera, i\)/, 'every CSM cascade camera is registered with the router');

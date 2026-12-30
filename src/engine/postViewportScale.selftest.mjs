@@ -9,7 +9,8 @@ import { CopyShader } from 'three/examples/jsm/shaders/CopyShader.js';
 import { LateFxPass } from './post.ts';
 import { SceneAAPass, SceneAerialPass } from './sceneSourcePass.ts';
 import { AdaptiveQualityPolicy } from './adaptiveQualityPolicy.ts';
-import { baseDynamicScale, carriedDynamicScale, dynamicScaleFloor, internalPixelRatio, RCAS_MIN_SCALE } from './renderScalePolicy.ts';
+import { baseDynamicScale, cappedPixelRatio, carriedDynamicScale, dynamicScaleFloor, internalPixelRatio, RCAS_MIN_SCALE } from './renderScalePolicy.ts';
+import { computeDynamicViewport } from './dynamicViewportScale.ts';
 import { MAX_CALIBRATED_FRAME_BUDGET_MS, presentationFrameBudgetMs } from './frameLoopScheduler.ts';
 import { PRESETS } from './quality.ts';
 import { createNamedHolds } from './namedHolds.ts';
@@ -17,7 +18,7 @@ import { createNamedHolds } from './namedHolds.ts';
 // Source-execute the production owner, preset-scaled pass wrappers, temporal
 // invalidator and reset entrypoints. Three's actual composer and render targets
 // run in Node; only GPU allocation/native canvas dimensions are renderer ports.
-const source = readFileSync(new URL('./post.ts', import.meta.url), 'utf8');
+const source = readFileSync(new URL('./post.ts', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 function sourceBetween(start, end) {
   const first = source.indexOf(start);
   assert.notEqual(first, -1, `missing production start: ${start}`);
@@ -43,9 +44,9 @@ assert.ok(targetMs, 'production cadence target exists');
 const createSizing = new Function(stripTypeScriptTypes(`
 function createSizing(ports) {
   const { renderer, composer, gtao, bloom, sceneAA, aerial, upscaler, size, THREE,
-    AdaptiveQualityPolicy, baseDynamicScale, carriedDynamicScale, internalPixelRatio, dynamicScaleFloor, RCAS_MIN_SCALE,
+    AdaptiveQualityPolicy, baseDynamicScale, cappedPixelRatio, carriedDynamicScale, internalPixelRatio, dynamicScaleFloor, RCAS_MIN_SCALE,
     MAX_CALIBRATED_FRAME_BUDGET_MS, presentationFrameBudgetMs, initialPreset, scale, emaPrev, emaCur, emaMat,
-    createNamedHolds } = ports;
+    computeDynamicViewport, createNamedHolds } = ports;
   let preset = initialPreset;
   const maxSamples = 4;
   ${samplesForPreset}
@@ -68,6 +69,27 @@ function createSizing(ports) {
   ${aoEnabled}
   ${applySize}
   ${reset}
+  let prevActiveW = 0, prevActiveH = 0;
+  const uvScale = new THREE.Vector2(1, 1);
+  const dynViewport = {
+    uniforms: { uDynUvScale: { value: uvScale } },
+    apply(w, h, cappedRatio, renderScale) {
+      const rect = computeDynamicViewport(w, h, cappedRatio, renderScale);
+      const fullW = Math.max(1, composer.renderTarget1.width);
+      const fullH = Math.max(1, composer.renderTarget1.height);
+      const activeW = Math.max(1, Math.min(fullW, rect.activeW));
+      const activeH = Math.max(1, Math.min(fullH, rect.activeH));
+      composer.renderTarget1.viewport.set(0, 0, activeW, activeH);
+      composer.renderTarget2.viewport.set(0, 0, activeW, activeH);
+      sceneAA.sceneTarget.viewport.set(0, 0, activeW, activeH);
+      uvScale.set(activeW / fullW, activeH / fullH);
+      aerial.uniforms.uInvSize.value.set(1 / activeW, 1 / activeH);
+      upscaler.setInputViewport(activeW, activeH);
+      if (prevActiveW > 0 && (prevActiveW !== activeW || prevActiveH !== activeH)) resetTemporalAoHistory();
+      prevActiveW = activeW; prevActiveH = activeH;
+      return { ...rect, fullW, fullH, activeW, activeH };
+    },
+  };
   const post = {
     ${method('setSize(w, h) {')},
     ${method('setAdaptiveSuspended(suspended) {')},
@@ -86,7 +108,7 @@ function createSizing(ports) {
     carriedRasterRatio = internalPixelRatio(renderer.getPixelRatio(), preset, qualityPolicy.dynamicScale);
     try { onPreset(p); } finally { carriedRasterRatio = null; }
   };
-  return { post, policy: qualityPolicy, changePreset: p => onPreset(p), changePresetCarried,
+  return { post, policy: qualityPolicy, dynViewport, changePreset: p => onPreset(p), changePresetCarried,
     seedHistory: () => { emaLastMs = 100; }, history: () => emaLastMs,
     governor: () => ({ dynPin, dynEma, dynRingN, dynRingI, dynWinFrames, dynWinMisses,
       dynBudgetMs, dynBestCadenceMs, dynLastDecision }),
@@ -127,13 +149,17 @@ function fixture(initialPreset = PRESETS.high, scale = 1, ratio = 1, { productio
     uCameraNear: { value: 0 }, uCameraFar: { value: 0 }, isActive: () => true };
   const lateFx = new LateFxPass(scene, camera, sceneTarget, lateTarget, softState);
   const output = new THREE.Vector2();
-  const upscaler = { setOutputSize: (w, h) => output.set(w, h) };
+  const inputViewport = new THREE.Vector2();
+  const upscaler = {
+    setOutputSize: (w, h) => output.set(w, h),
+    setInputViewport: (w, h) => inputViewport.set(w, h),
+  };
   const emaPrev = gtao.pdRenderTarget.clone(), emaCur = gtao.pdRenderTarget.clone();
   const emaMat = { uniforms: { uTexel: { value: new THREE.Vector2() } } };
   const owner = createSizing({ renderer, composer, gtao, bloom, sceneAA, aerial, upscaler,
-    size, THREE, AdaptiveQualityPolicy, baseDynamicScale, carriedDynamicScale, internalPixelRatio, dynamicScaleFloor,
+    size, THREE, AdaptiveQualityPolicy, baseDynamicScale, cappedPixelRatio, carriedDynamicScale, internalPixelRatio, dynamicScaleFloor,
     RCAS_MIN_SCALE, MAX_CALIBRATED_FRAME_BUDGET_MS, presentationFrameBudgetMs, initialPreset, scale, emaPrev, emaCur, emaMat,
-    createNamedHolds });
+    computeDynamicViewport, createNamedHolds });
   const passes = [sceneAA, aerial, gtao, lateFx, bloom];
   for (const [index, pass] of passes.entries()) {
     const original = pass.setSize;
@@ -152,6 +178,9 @@ function fixture(initialPreset = PRESETS.high, scale = 1, ratio = 1, { productio
     history: [emaPrev.width, emaPrev.height, emaCur.width, emaCur.height],
     bloom: [bloom.renderTargetBright.width, bloom.renderTargetBright.height],
     inverse: aerial.uniforms.uInvSize.value.toArray(), output: output.toArray(),
+    viewport: sceneTarget.viewport.toArray(),
+    inputViewport: inputViewport.toArray(),
+    uvScale: owner.dynViewport.uniforms.uDynUvScale.value.toArray(),
   });
   const result = { ...owner, renderer, composer, sceneAA, lateFx, gtao, bloom, calls, allocations,
     resize, prepare, dimensions, output, clear: () => { calls.length = 0; allocations.length = 0; } };
@@ -214,8 +243,14 @@ try {
     assert.deepEqual(f.output.toArray(), [4320, 2700]);
     assert.equal(f.history(), 100); assert.equal(f.prepare(), 0);
     const before = f.dimensions(); f.policy.setDynamicScale(0.5); f.clear(); f.resize();
-    traversals(f, 1, 'policy scale changes effective raster');
-    assert.notDeepEqual(f.dimensions().color, before.color);
+    traversals(f, 0, 'policy scale changes active viewport without reallocating targets');
+    assert.deepEqual(f.dimensions().color, before.color, 'backing targets stay at full preset ceiling');
+    assert.equal(f.prepare(), 0, 'LateFX targets remain prepared across dynamic scale change');
+    assert.notDeepEqual(f.dimensions().viewport, before.viewport, 'active viewport shrinks with dynScale');
+    assert.ok(f.dimensions().uvScale[0] < 1 && f.dimensions().uvScale[1] < 1, 'UV scale shrinks with dynScale');
+    assert.deepEqual(f.dimensions().inputViewport, f.dimensions().viewport.slice(2), 'upscaler input viewport tracks active viewport');
+    assert.deepEqual(f.dimensions().inverse, [1 / f.dimensions().viewport[2], 1 / f.dimensions().viewport[3]]);
+    assert.equal(f.history(), -1e9, 'temporal AO history resets when active viewport changes');
   }
   {
     // (local-fps-265) the governor's tier cut carries its raster: Auto High at its 0.67 native floor cut to an Auto Medium
@@ -285,10 +320,22 @@ try {
     traversals(f, 1, 'renewed renderer lifetime at unchanged dimensions');
     assert.equal(f.history(), -1e9); assert.equal(f.prepare(), 2);
     f.clear(); f.post.resetAdaptiveResolution(); traversals(f, 0, 'post-restore phase reset reuses repaired size');
-    const g = fixture(PRESETS.high, 1, 2); g.resize(); g.clear();
-    g.post.pinDynScale(0.8); traversals(g, 1, 'resolution governor applies real relief');
-    g.clear(); g.post.resetAdaptiveResolution(); traversals(g, 1, 'phase reset restores original sharp raster');
+    const g = fixture(PRESETS.high, 1, 2); g.resize(); g.prepare(); g.seedHistory(); g.clear();
+    const gFull = g.dimensions();
+    g.post.pinDynScale(0.8); traversals(g, 0, 'resolution governor applies relief via viewport without reallocation');
+    assert.deepEqual(g.dimensions().color, gFull.color, 'backing buffer stays at full 1.5x preset ceiling');
+    assert.deepEqual(g.dimensions().viewport, [0, 0, 1944, 1215], 'active viewport reflects clamped 0.9 retina floor (1.35x effective scale)');
+    assert.deepEqual(g.dimensions().inputViewport, [1944, 1215]);
+    assert.equal(g.renderer.domElement.dataset.renderScale, '1.350');
+    assert.equal(g.renderer.domElement.dataset.dynScale, '0.900');
+    assert.equal(g.prepare(), 0, 'LateFX stays prepared');
+    assert.equal(g.history(), -1e9, 'temporal AO history invalidated on viewport step');
+    g.seedHistory(); g.clear(); g.post.resetAdaptiveResolution(); traversals(g, 0, 'phase reset restores sharp viewport without reallocation');
     assert.equal(g.policy.dynamicScale, 1);
+    assert.deepEqual(g.dimensions().viewport, gFull.viewport, 'viewport returns to full preset ceiling');
+    assert.deepEqual(g.dimensions().uvScale, [1, 1], 'UV scale returns to exact identity');
+    assert.equal(g.prepare(), 0, 'LateFX stays prepared on reset');
+    assert.equal(g.history(), -1e9, 'phase reset still invalidates temporal AO history');
   }
   {
     const f = fixture(); f.resize();
@@ -318,8 +365,9 @@ try {
       f.resize(w, h, ratio);
       for (const [name, size] of Object.entries(f.dimensions())) {
         // (the stub's native output is the canvas; FsrUpscalePass.setOutputSize floors it at one pixel itself)
-        if (name === 'inverse' || name === 'output') continue;
-        for (const v of size) assert.ok(Number.isInteger(v) && v >= 1, `${w} x ${h} @ ${ratio}: ${name} ${size} is whole pixels`);
+        if (name === 'inverse' || name === 'output' || name === 'uvScale') continue;
+        const vals = name === 'viewport' ? size.slice(2) : size;
+        for (const v of vals) assert.ok(Number.isInteger(v) && v >= 1, `${w} x ${h} @ ${ratio}: ${name} ${size} is whole pixels`);
       }
       assert.equal(f.lateFx.target.width, f.composer.renderTarget1.width, 'the late target matches the composer (the direct colour handoff)');
       assert.equal(f.sceneAA.sceneTarget.width, f.composer.renderTarget1.width);

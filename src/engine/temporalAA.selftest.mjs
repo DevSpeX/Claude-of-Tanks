@@ -97,7 +97,7 @@ const taaAt = post.indexOf('composer.addPass(taa);');
 const bloomAt = post.indexOf('composer.addPass(bloom);');
 assert.ok(lateFxAt > 0 && taaAt > lateFxAt && bloomAt > taaAt, 'temporal AA sits after the late fx pass and before bloom');
 assert.match(post, /new TemporalAAPass\(camera, sceneDepth, size\.x, size\.y\)/, 'the pass reprojects through the resolved scene depth');
-assert.match(post, /const jittered = taa\.enabled;\n\s*if \(jittered\) \{\n\s*const \[jx, jy\] = taaJitterOffset\(taaFrame\+\+\);\n\s*applyProjectionJitter\(camera\.projectionMatrix, jx, jy, sceneTarget\.width, sceneTarget\.height\);\n\s*camera\.projectionMatrixInverse\.copy\(camera\.projectionMatrix\)\.invert\(\);/, 'the scene render is jittered at the internal resolution');
+assert.match(post, /const jittered = taa\.enabled;\n\s*if \(jittered\) \{\n\s*const \[jx, jy\] = taaJitterOffset\(taaFrame\+\+\);\n\s*applyProjectionJitter\(camera\.projectionMatrix, jx, jy, sceneTarget\.viewport\?\.z \|\| sceneTarget\.width, sceneTarget\.viewport\?\.w \|\| sceneTarget\.height\);\n\s*camera\.projectionMatrixInverse\.copy\(camera\.projectionMatrix\)\.invert\(\);/, 'the scene render is jittered at the internal resolution');
 assert.match(post, /if \(jittered\) camera\.updateProjectionMatrix\(\);/, 'the unjittered projection is restored after every render');
 assert.ok(post.indexOf('const jittered = taa.enabled;') < post.indexOf('if (canonicalPrefix) sceneAA.beginMatrixFrame(renderer);'), 'the late fx matrix capture sees the jittered projection');
 // (2026-11-02 audit R4) the preset listener is the pass's one owner; a named hold (a Studio film) keeps it off

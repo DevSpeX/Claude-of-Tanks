@@ -1395,7 +1395,7 @@ import { A11Y } from './accessibilityPreferences.ts';
 import { uiIconSVG } from './uiIcons.ts';
 import type { IconId } from './icons/icon.ts';
 import { closeSurface, openSurface, type TransientSurface } from './components/surfaceStack.ts';
-import { setAttr, setData, setDisabled, setHidden, setText } from './domWrite.ts';
+import { setAttr, setBoolAttr, setClass, setData, setDisabled, setHidden, setText } from './domWrite.ts';
 import { CONSUMABLE_READY_MARK, cooldownRemaining } from '../game/consumables.ts';
 import {
   BATTLE_CONSUMABLES_EVENT, CONSUMABLE_ICONS, DEFAULT_CONSUMABLE_LOADOUT, consumableNameKey, isConsumableId,
@@ -2771,7 +2771,7 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
     // the deterministic default text; live battles settle onto measured fps.
     if (netFrames < 30 || now - netLastPaintMs < 250) return;
     netLastPaintMs = now;
-    netEl.classList.toggle('metered', true);
+    setClass(netEl, 'metered', true);
     const fps = Math.max(1, Math.min(999, Math.round(1 / netEmaDt)));
     // Local play has no transport hop and reports 0 ms. Multiplayer forwards
     // the runtime client's measured RTT; never synthesize a decorative ping.
@@ -2780,7 +2780,7 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
     setText(netFpsValue, String(fps));
     setAttr(netFpsUnit, 'class', `cot-net-unit fps ${fps >= 50 ? 'good' : fps >= 28 ? 'warn' : 'bad'}`);
     setText(netPingValue, ping > 0 ? String(ping) : t('hud.net.local'));
-    netPingValue.classList.toggle('num', ping > 0); // a ticking ms readout; the local link stays a word
+    setClass(netPingValue, 'num', ping > 0); // a ticking ms readout; the local link stays a word
     setText(netPingLabel, ping > 0 ? t('hud.net.ms') : t('hud.net.link'));
     setAttr(netPingUnit, 'class', `cot-net-unit ping ${ping <= 0 ? 'local' : ping < 80 ? 'good' : ping < 160 ? 'warn' : 'bad'}`);
     setAttr(netUnits, 'aria-label', ping > 0
@@ -3218,10 +3218,10 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
   let controlsModeMoves={turbo:false,airSpin:false,charges:0};
   let lastSpinPips='';
   function setControlsJumpMode(on:boolean,moves:{turbo:boolean;airSpin:boolean;charges:number}=controlsModeMoves):void{
-    jumpHint.classList.toggle('on',on);
+    setClass(jumpHint,'on',on);
     controlsModeMoves=moves;
-    turboTile.button.classList.toggle('on',on&&moves.turbo);
-    spinTile.button.classList.toggle('on',on&&moves.airSpin);
+    setClass(turboTile.button,'on',on&&moves.turbo);
+    setClass(spinTile.button,'on',on&&moves.airSpin);
     if(controlsJumpMode===on)return;
     controlsJumpMode=on;
     arrangeVehicleControls(controlsRow,vehicleControls,on);
@@ -3246,9 +3246,9 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
   /** A control's caption: its name, or a count it is showing (a cooldown), which a touch tile shows alone. */
   const setControlText = (label: Element, text: string, count: boolean): void => {
     setText(label, text);
-    label.toggleAttribute('data-count', count);
+    setBoolAttr(label, 'data-count', count);
     // a count is a figure (the .num voice); a name reads as the control's glyph (battleHudLayout.css, the 11 px floor)
-    label.classList.toggle('num', count);
+    setClass(label, 'num', count);
   };
   const reloadForSlot=createVehicleCooldownReader();
   function updateSpecialAction(player: HudTank | null | undefined, aim: HudAimInput | null | undefined = null): void {
@@ -3258,10 +3258,10 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
     // ground press; thrust-boosts-279: until the flight's charges are spent, and dark through a burn and the gap between
     // presses), its caption the charges left as pips; the jump dims in flight
     const flying=tankAirborne(player?.state);
-    jumpHint.toggleAttribute('data-airborne',flying&&controlsModeMoves.airSpin);
+    setBoolAttr(jumpHint,'data-airborne',flying&&controlsModeMoves.airSpin);
     const charges=controlsModeMoves.charges;
     const spinGrey=!canTankBoost(player?.state,charges)||airSpinCooldown.readyIn(lastTimeS)>0;
-    spinTile.button.toggleAttribute('data-grounded',spinGrey);
+    setBoolAttr(spinTile.button,'data-grounded',spinGrey);
     const boostsLeft=tankBoostsLeft(player?.state,charges);
     // (the count a figure in the label's slot, as the smoke's; the pips a strip of `charges` along the tile's foot,
     // battleHudLayout.css: the dry run's five glyphs overflowed the tile onto the key and Turbo's)
@@ -3277,7 +3277,7 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
     setDisabled(spinTile.button,!canControl||spinGrey);
     const turboWait=turboCooldown.readyIn(lastTimeS);
     setDisabled(turboTile.button,!canControl||turboWait>0);
-    turboTile.button.toggleAttribute('data-cooling',turboWait>0);
+    setBoolAttr(turboTile.button,'data-cooling',turboWait>0);
     const refill=String(Math.round(turboCooldown.refill(lastTimeS)*20)/20);
     if(turboTile.button.dataset.refill!==refill){turboTile.button.dataset.refill=refill;turboTile.button.style.setProperty('--refill',refill);}
     setControlText(turboTile.label,turboWait>0?t('systems.cooldown',{seconds:Math.ceil(turboWait)}):t('hud.turbo'),turboWait>0);
@@ -3293,17 +3293,17 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
     const drone = droneControl(flight, canControl);
     setDisabled(droneButton, drone.disabled);
     setData(droneButton, 'phase', drone.phase);
-    droneButton.classList.toggle('active', !!flight?.active);
+    setClass(droneButton, 'active', !!flight?.active);
     setAttr(droneButton, 'aria-pressed', String(!!flight?.active));
     const droneWait = !flight?.active && (flight?.cooldownS ?? 0) > 0;
     setControlText(droneLabel, flight?.active ? t('systems.drone.return') : droneWait ? `${Math.ceil(flight!.cooldownS)}s` : t('systems.drone'), droneWait);
 
-    root.classList.toggle('aerial-active', !!flight?.active);
+    setClass(root, 'aerial-active', !!flight?.active);
     // (perf-249) the key hints leave a flight by this class on the body (settings.ts), not body:has(.cot-hud.aerial-active):
     // a body subject made every write anywhere in the page re-match the rule and restyle the whole page (~1,300 elements,
     // ~11 ms a frame, forced at the reticle's first canvas font). This root is the page's one HUD and never leaves it.
-    document.body.classList.toggle('cot-hud-aerial', !!flight?.active);
-    root.classList.toggle('aerial-drone', flight?.kind === 'drone' && flight.active);
+    setClass(document.body, 'cot-hud-aerial', !!flight?.active);
+    setClass(root, 'aerial-drone', flight?.kind === 'drone' && flight.active);
     const kit=auxiliaryCapabilities(player?.spec), state=player?.combat?.auxiliary;
     for(const {action,button,help,silencedHelp,label,status} of auxiliaryButtons){
       setHidden(button,!(action==='smoke'?kit?.smoke.length:action==='lights'?kit?.lights:kit?.guns.length));
@@ -3314,11 +3314,11 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
       // interaction census's mark for these toggles (INTERACTION_EXEMPT in interactionRegistry.ts)
       const roofModule=player?.combat?.modules?.roofGun?.state, roof=action==='roofGun'?roofGunSwitch(state?.gunOn,roofModule):null;
       const active=action==='roofGun'?roof!=='off':action==='lights'?(state?.lights===1 || (state?.lights!==0 && defaultLightsOn)):false;
-      button.classList.toggle('active',active);
+      setClass(button,'active',active);
       if(action!=='smoke')setAttr(button,'aria-pressed',String(active));
       // (mobile-controls-283) a phone's toolbar fold carries the lights (touchControls.ts): it hears what this tile shows
       if(action==='lights'){const said=`${!button.hidden}:${active}`;if(said!==lightsSaid){lightsSaid=said;bus.emit('hud:lights',{fitted:!button.hidden,on:active});}}
-      if(roof){button.classList.toggle('silenced',roof==='silenced');const tip=roof==='silenced'?silencedHelp:help;setData(button,'tip',tip);setAttr(button,'aria-label',tip);}
+      if(roof){setClass(button,'silenced',roof==='silenced');const tip=roof==='silenced'?silencedHelp:help;setData(button,'tip',tip);setAttr(button,'aria-label',tip);}
       setDisabled(button,!canControl||(!!roof&&!roofGunTogglable(state?.gunOn,roofModule))||(action==='smoke'&&(cooldown>0||state?.smokeCharges===0)));
       const smokeWait=action==='smoke'&&state?.smokeCharges!==0&&cooldown>0;
       setControlText(label,action==='smoke' && state?.smokeCharges===0 ? '0'
@@ -3332,10 +3332,10 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
     if (descriptor) {
       specialKind = descriptor.kind;
       const suspension = specialKind === SPECIAL_ACTION_KINDS.HYDROPNEUMATIC_AIM;
-      specialLabel.dataset.short = t(vehicleAction('suspension').label);
-      specialButton.setAttribute('aria-label', specialLabel.dataset.short);
-      specialButton.classList.toggle('show', suspension);
-      specialButton.hidden = !suspension;
+      setData(specialLabel, 'short', t(vehicleAction('suspension').label));
+      setAttr(specialButton, 'aria-label', specialLabel.dataset.short || '');
+      setClass(specialButton, 'show', suspension);
+      setHidden(specialButton, !suspension);
     }
     const extraMissileSlot=guidedMissileSlot(player?.spec);
     setHidden(missileButton,extraMissileSlot<0||!player?.spec?.gun?.shells.some(shell=>!shell.guided));
@@ -3346,9 +3346,9 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
     const missileEmpty=emptyMissileLabel!==null;
     setDisabled(missileButton,!canControl||missileEmpty);
     // Owner 2026-10-17 (out of ammo): a spent launcher shows its struck icon in the danger ink; the count is spoken only.
-    missileButton.classList.toggle('empty',missileEmpty);
+    setClass(missileButton,'empty',missileEmpty);
     const missileSelected=player?.combat?.shellSlot===extraMissileSlot;
-    missileButton.classList.toggle('active',missileSelected&&!missileEmpty);setAttr(missileButton,'aria-pressed',String(missileSelected));
+    setClass(missileButton,'active',missileSelected&&!missileEmpty);setAttr(missileButton,'aria-pressed',String(missileSelected));
     const action = player?.specialAction;
     // Missile selection is ordinary ammunition state. Keep the E shortcut
     // visibly latched for as long as that slot remains selected; 1/2/3 are
@@ -3365,14 +3365,14 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
     const reloadWait=autoloaded&&!reloadEmpty?Math.ceil(combat?.gunReload?.t??combat?.reload.t??0):0;
     // (a magazine reload's seconds are the reticle's countdown: the control keeps its word, busy, UI-LOCKDOWN B6)
     setControlText(reloadLabel,t(vehicleAction('reload').label),reloadWait>0);
-    reloadButton.classList.toggle('empty',reloadEmpty);
+    setClass(reloadButton,'empty',reloadEmpty);
     setDisabled(reloadButton,!canControl||!autoloaded||reloadEmpty);
     const suspension = specialKind === SPECIAL_ACTION_KINDS.HYDROPNEUMATIC_AIM;
     setControlText(specialLabel,specialLabel.dataset.short||'',false);
     setText(specialStatus, '');
-    specialButton.classList.toggle('active', active&&suspension);
+    setClass(specialButton,'active', active&&suspension);
     // (toggle with its force writes nothing when unchanged; remove() always rewrites the class attribute)
-    specialButton.classList.toggle('pending', false);
+    setClass(specialButton,'pending', false);
     setDisabled(specialButton, !canControl || !suspension);
     setAttr(specialButton, 'aria-pressed', active&&suspension ? 'true' : 'false');
   }
@@ -9546,7 +9546,7 @@ export function initHud(bus: EventBus, view: HudView | null = null): HudRuntime 
       setText(specialKey,frame.auxiliaryKeyLabels.specialAction ?? 'E');
       setText(droneKey,frame.auxiliaryKeyLabels.drone ?? 'V');
     }
-    root.classList.toggle('realistic-mode', frame.matchModeState?.id === 'realistic');
+    setClass(root, 'realistic-mode', frame.matchModeState?.id === 'realistic');
     updateRangeCard(frame);
     updateSpecialAction(frame.player || playerRef, frame.aim);
     const flier = frame.player || playerRef;

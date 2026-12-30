@@ -20,7 +20,7 @@
 // Workers not listed keep Vite's separate bundle. The build fails when a listed worker is not constructed with
 // that literal pattern, when a private copy is never imported by it, or when Vite's preload helper changes shape.
 import { existsSync, realpathSync } from 'node:fs';
-import { basename, dirname, extname, posix, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, posix, relative, resolve } from 'node:path';
 import type { Plugin } from 'vite';
 
 interface SharedWorkerOptions {
@@ -67,6 +67,11 @@ export function sharedWorkerChunks({ workers }: SharedWorkerOptions): Plugin[] {
   const copiesUsed = new Set<string>();
   let helperGuarded = false;
   const clean = (id: string): string => id.split('?', 1)[0]!;
+  const canonicalFile = (file: string): string => {
+    const drivePath = clean(file).replace(/^\/([A-Za-z]:[\\/])/, '$1');
+    const absolute = isAbsolute(drivePath) ? drivePath : resolve(root, drivePath);
+    try { return realpathSync(absolute); } catch { return resolve(absolute); }
+  };
   return [{
     name: 'cot-shared-worker-chunks',
     apply: 'build',
@@ -76,9 +81,9 @@ export function sharedWorkerChunks({ workers }: SharedWorkerOptions): Plugin[] {
       root = config.root;
       // Module ids are real paths (a temporary root may sit behind a symlink such as /var -> /private/var).
       const real = (file: string): string => {
-        const path = resolve(root, file);
+        const path = canonicalFile(file);
         if (!existsSync(path)) throw new Error(`cot-shared-worker-chunks: ${file} does not exist`);
-        return realpathSync(path);
+        return path;
       };
       workerFiles = new Map(Object.entries(workers).map(([file, options]) => [real(file),
         new Set((options.privateCopies ?? []).map(real))]));
@@ -92,12 +97,14 @@ export function sharedWorkerChunks({ workers }: SharedWorkerOptions): Plugin[] {
     },
     async resolveId(source, importer) {
       if (!importer || !source.startsWith('.')) return null;
-      const copies = workerFiles.get(clean(importer));
+      const copies = workerFiles.get(canonicalFile(importer));
       if (!copies?.size) return null;
       const resolved = await this.resolve(source, importer, { skipSelf: true });
-      if (!resolved || !copies.has(clean(resolved.id))) return null;
-      copiesUsed.add(clean(resolved.id));
-      return `${clean(resolved.id)}${PRIVATE_COPY_QUERY}`;
+      if (!resolved) return null;
+      const file = canonicalFile(resolved.id);
+      if (!copies.has(file)) return null;
+      copiesUsed.add(file);
+      return `${file}${PRIVATE_COPY_QUERY}`;
     },
     transform(code, id) {
       if (id === PRELOAD_HELPER_ID) {
@@ -105,12 +112,13 @@ export function sharedWorkerChunks({ workers }: SharedWorkerOptions): Plugin[] {
         return { code: guardPreloadHelper(code), map: null };
       }
       if (!code.includes('new Worker') || id.includes(PRIVATE_COPY_QUERY)) return null;
-      const out = rewriteWorkerSites(code, clean(id), (file) => workerFiles.has(file), (file) => {
-        let index = refByFile.get(file);
+      const out = rewriteWorkerSites(code, clean(id), (file) => workerFiles.has(canonicalFile(file)), (file) => {
+        const workerFile = canonicalFile(file);
+        let index = refByFile.get(workerFile);
         if (index === undefined) {
           index = refs.length;
-          refs.push(this.emitFile({ type: 'chunk', id: file, name: basename(file, extname(file)) }));
-          refByFile.set(file, index);
+          refs.push(this.emitFile({ type: 'chunk', id: workerFile, name: basename(workerFile, extname(workerFile)) }));
+          refByFile.set(workerFile, index);
         }
         return index;
       });

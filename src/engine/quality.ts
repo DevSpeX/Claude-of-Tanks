@@ -744,7 +744,10 @@ function heuristicAutoCap(): AutoTier | null {
   // Meteor Lake's "Intel(R) Arc(TM) Graphics" and Lunar Lake's "Arc(TM) 140V / 130V" are integrated (780M class);
   // the Arc dGPUs carry an A / B model ("Arc(TM) A770", "B580") and stay uncapped.
   const intelArcIntegrated = /intel/.test(gpu) && /\barc(?:\(tm\))?\s+(?:graphics|1\d0[vt])\b/.test(gpu);
-  if (intelIntegrated || amdIntegrated || intelArcIntegrated
+  // Base Apple Silicon (7-10 GPU cores driving a 2x Retina panel) matches Radeon 780M / Arc 140V class;
+  // Pro, Max and Ultra stay uncapped at High. Explicit user preset choices always override Auto.
+  const appleBaseIntegrated = /\bapple\s+m[1-9]\b/.test(gpu) && !/\b(?:pro|max|ultra)\b/.test(gpu);
+  if (intelIntegrated || amdIntegrated || intelArcIntegrated || appleBaseIntegrated
     || /\b(mali|adreno|powervr|videocore)\b/.test(gpu)) return 'medium';
   let mem: number | null | undefined = null;
   let cores: number | null | undefined = null;

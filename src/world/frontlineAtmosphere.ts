@@ -11,6 +11,7 @@
 // every event is emitted on the bus with its world position and the audio
 // mixer applies the travel delay and a long-range law of its own.
 import * as THREE from 'three';
+import { setShadowCasterProfile } from '../engine/renderLayers.ts';
 import { isMapId, type MapId } from './maps/catalog.ts';
 import { emitBreakFx, emitDestroyed, registerWorldDestructibles, setAmbientRoundSource, type AmbientRoundDraw } from './destructibles.ts';
 import { buildFlyover, flyoversForMap, type FlyoverType } from './flyoverAircraft.ts';
@@ -330,6 +331,8 @@ export function createFrontlineAtmosphere(options: FrontlineAtmosphereOptions): 
   const aaHeads = new THREE.InstancedMesh(aaHeadGeometry, aaMaterial, aaCap);
   aaHeads.name = 'frontline-aa-heads'; aaHeads.count = 0; aaHeads.castShadow = true;
   aaHeads.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  setShadowCasterProfile(aaBases, { heightM: 2.6, instanced: true });
+  setShadowCasterProfile(aaHeads, { heightM: 2.6, instanced: true });
   group.add(aaBases, aaHeads);
   interface AaGun { pos: THREE.Vector3; yaw: number; pitch: number; nextBurstAt: number; shotsLeft: number; nextShotAt: number; destroyed: boolean; }
   const aaGuns: AaGun[] = [];
@@ -514,6 +517,8 @@ export function createFrontlineAtmosphere(options: FrontlineAtmosphereOptions): 
     aaBases.count = count; aaHeads.count = count;
     aaBases.instanceMatrix.needsUpdate = true;
     writeAaHeads();
+    aaBases.computeBoundingSphere();
+    aaHeads.computeBoundingSphere();
   }
 
   function writeAaHeads(): void {

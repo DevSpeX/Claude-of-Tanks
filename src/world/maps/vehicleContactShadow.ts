@@ -32,6 +32,30 @@ export function vehicleShadowCaster(pool: THREE.InstancedMesh, geometry: THREE.B
   return caster;
 }
 
+const SANDBAG_SHADOW_SPECS = {
+  sandbagbig: { along: 'x', half: 1.787, depth: 0.438, top: 1.23, sink: 0.12 },
+  sandbagsmall: { along: 'x', half: 1.304, depth: 0.421, top: 0.95, sink: 0.1 },
+  sandbagwall: { along: 'z', half: 1.477, depth: 0.497, top: 0.9, sink: 0.1 },
+} as const;
+
+/** Low 12-triangle battered hull proxy matching SANDBAG_STACKS outer bounds (fieldworksKit.ts). */
+export function buildSandbagShadowProxy(kind: keyof typeof SANDBAG_SHADOW_SPECS): THREE.BufferGeometry {
+  const s = SANDBAG_SHADOW_SPECS[kind];
+  const geo = new THREE.BoxGeometry(s.half * 2, s.top + s.sink, s.depth * 2);
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+  const topHalf = Math.max(0.08, s.depth - 0.12);
+  for (let i = 0; i < pos.count; i++) {
+    if (pos.getY(i) > 0) pos.setZ(i, Math.sign(pos.getZ(i)) * topHalf);
+  }
+  geo.translate(0, (s.top - s.sink) / 2, 0);
+  if (s.along === 'z') geo.rotateY(Math.PI / 2);
+  geo.deleteAttribute('uv');
+  geo.computeVertexNormals();
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
 interface ContactRecord {
   kind: string;
   x: number;

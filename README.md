@@ -313,6 +313,17 @@ edited, exported as JSON, captured as a high-resolution still, or recorded as vi
 The [tank-generation handbook](docs/tank-generation/README.md) covers how a vehicle is built: measured geometry, Gallery
 markup review, independent review gates, agent briefs, and handoff templates.
 
+## Windows desktop build
+
+The optional Electron wrapper packages the existing browser game in a Windows installer; it does not replace the
+Three.js/WebGL renderer or promise higher frame rates. Build and run it locally with `npm ci` and
+`npm run desktop:run`, or create the x64 NSIS installer with `npm run desktop:package`. The installer is written to
+`release/desktop/` and includes the applicable project and third-party notices.
+
+The packaged game contains Reserved Content. The installer is for private, non-commercial evaluation, gameplay,
+education, or experimentation only; do not publish or distribute it without the copyright owner's written permission.
+See [LICENSE-POLICY.md](LICENSE-POLICY.md) and [docs/DESKTOP-WINDOWS.md](docs/DESKTOP-WINDOWS.md).
+
 [Browse the full archive](public/media/site50-r14/archive.json),
 [open the public Tank Gallery](https://cot.kevinliu.studio/gallery), or
 [build a new shot in Scene Studio](https://cot.kevinliu.studio/studio).

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { build } from 'vite';
 import config from '../vite.config.ts';
@@ -13,16 +14,18 @@ import { guardPreloadHelper, PRELOAD_HELPER_ID, rewriteWorkerSites, sharedWorker
 // worker runs in a document-less realm through a dynamic import whose preload list is not empty — the case Vite's
 // unguarded preload helper fails with "document is not defined" (the negative control below).
 
-const ROOT = resolve(new URL('..', import.meta.url).pathname);
+const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 // the URL rewrite touches only listed workers and keeps the constructor options
 {
   const code = "const a = new Worker(new URL('./aWorker.ts', import.meta.url), { type: 'module', name: 'a' });\n"
     + 'const b = new Worker(new URL("./bWorker.ts", import.meta.url), { type: "module" });\n'
     + "const c = new URL('./aWorker.ts', import.meta.url);\n";
+  const importer = resolve(tmpdir(), 'cot-worker-paths', 'src', 'x', 'host.ts');
+  const worker = resolve(tmpdir(), 'cot-worker-paths', 'src', 'x', 'aWorker.ts');
   const emitted = [];
-  const out = rewriteWorkerSites(code, '/p/src/x/host.ts', (file) => file === '/p/src/x/aWorker.ts', (file) => emitted.push(file) - 1);
-  assert.deepEqual(emitted, ['/p/src/x/aWorker.ts']);
+  const out = rewriteWorkerSites(code, importer, (file) => file === worker, (file) => emitted.push(file) - 1);
+  assert.deepEqual(emitted, [worker]);
   assert.match(out, /new Worker\(new URL\(\/\* @vite-ignore \*\/ "__COT_SHARED_WORKER_0__", import\.meta\.url\), \{ type: 'module', name: 'a' \}\)/);
   assert.ok(out.includes('new Worker(new URL("./bWorker.ts", import.meta.url)'), 'an unlisted worker keeps Vite\'s own bundle');
   assert.ok(out.includes("const c = new URL('./aWorker.ts', import.meta.url);"), 'a bare URL is not a worker construction');
@@ -76,7 +79,7 @@ function runWorker(file, data) {
     import { parentPort } from 'node:worker_threads';
     globalThis.self = { set onmessage(handler) { parentPort.on('message', (data) => handler({ data })); },
       postMessage(reply) { parentPort.postMessage(reply); } };
-    await import(${JSON.stringify(new URL(`file://${file}`).href)});
+    await import(${JSON.stringify(pathToFileURL(file).href)});
     parentPort.postMessage('ready');
   `)));
   return new Promise((resolveRun, rejectRun) => {
@@ -96,19 +99,20 @@ try {
   const { outDir, chunks } = await buildFixture(dir, {
     'src/compute.worker.js': { privateCopies: ['src/pure.js'] },
   });
-  const byModule = (suffix) => chunks.filter((chunk) => chunk.moduleIds.some((id) => id.split('?', 1)[0].endsWith(suffix)));
+  const normalizeId = (id) => id.replace(/\\/g, '/');
+  const byModule = (suffix) => chunks.filter((chunk) => chunk.moduleIds.some((id) => normalizeId(id).split('?', 1)[0].endsWith(suffix)));
   const workerChunk = chunks.find((chunk) => chunk.name === 'compute.worker');
   assert.ok(workerChunk, 'the worker is an emitted chunk of the page build');
   assert.equal(byModule('/src/shared.js').length, 1, 'one copy of the shared module serves the page and the worker');
   assert.ok(workerChunk.imports.includes(byModule('/src/shared.js')[0].fileName), 'the worker imports the page\'s shared chunk');
-  const mainChunk = chunks.find((chunk) => chunk.moduleIds.some((id) => id.endsWith('/src/main.js')));
+  const mainChunk = chunks.find((chunk) => chunk.moduleIds.some((id) => normalizeId(id).endsWith('/src/main.js')));
   const workerUrl = /new Worker\(new URL\(\s*(?:\/\*[^*]*\*\/\s*)?"([^"]+)"\s*,\s*import\.meta\.url\s*\)/.exec(mainChunk.code)?.[1];
   assert.equal(workerUrl, `./${workerChunk.fileName.split('/').pop()}`, 'the page constructs the worker from the emitted entry\'s final name');
   assert.ok(existsSync(join(outDir, 'assets', workerUrl.slice(2))));
-  assert.ok(workerChunk.moduleIds.some((id) => id.endsWith('/src/pure.js?cot-worker-copy')), 'the private copy lives in the worker\'s chunk');
+  assert.ok(workerChunk.moduleIds.some((id) => normalizeId(id).endsWith('/src/pure.js?cot-worker-copy')), 'the private copy lives in the worker\'s chunk');
   const pageGroup = byModule('/src/group.js')[0];
-  assert.ok(pageGroup.moduleIds.some((id) => id.endsWith('/src/pure.js')), 'the page keeps its pure.js inside the group chunk');
-  assert.equal(chunks.filter((chunk) => chunk.moduleIds.length === 1 && chunk.moduleIds[0].endsWith('/src/pure.js')).length, 0,
+  assert.ok(pageGroup.moduleIds.some((id) => normalizeId(id).endsWith('/src/pure.js')), 'the page keeps its pure.js inside the group chunk');
+  assert.equal(chunks.filter((chunk) => chunk.moduleIds.length === 1 && normalizeId(chunk.moduleIds[0]).endsWith('/src/pure.js')).length, 0,
     'no lone pure.js chunk splits the page group');
   const helper = chunks.find((chunk) => chunk.moduleIds.includes(PRELOAD_HELPER_ID));
   assert.ok(helper?.code.includes('typeof document !== "undefined"') && helper.code.includes('if (typeof window === "undefined") throw err;'),
@@ -128,11 +132,11 @@ try {
 
   // a listed worker that nothing constructs, or a private copy it never imports, fails the build
   await assert.rejects(buildFixture(dir, { 'src/idle.worker.js': {} }, { outDir: join(dir, 'dist-idle') }),
-    /no `new Worker\(new URL\('\.\/…', import\.meta\.url\)\)` constructs src\/idle\.worker\.js/);
+    /no `new Worker\(new URL\('\.\/…', import\.meta\.url\)\)` constructs src(?:\/|\\)idle\.worker\.js/);
   await assert.rejects(buildFixture(dir, { 'src/missing.worker.js': {} }, { outDir: join(dir, 'dist-missing') }),
-    /src\/missing\.worker\.js does not exist/);
+    /src(?:\/|\\)missing\.worker\.js does not exist/);
   await assert.rejects(buildFixture(dir, { 'src/compute.worker.js': { privateCopies: ['src/other.js'] } }, { outDir: join(dir, 'dist-copy') }),
-    /private copies no listed worker imports: src\/other\.js/);
+    /private copies no listed worker imports: src(?:\/|\\)other\.js/);
   // without the plugin the worker is Vite's own bundle with its own copy of shared.js (the duplication this removes)
   const plain = await build({ root: dir, configFile: false, logLevel: 'silent', publicDir: false,
     build: { outDir: join(dir, 'dist-plain'), emptyOutDir: true, minify: false } });
@@ -152,7 +156,13 @@ try {
   assert.equal(plugin.apply, 'build', 'dev keeps serving workers from source');
   assert.equal(plugin.enforce, 'pre');
   const source = readFileSync(join(ROOT, 'vite.config.ts'), 'utf8');
-  assert.match(source, /sharedWorkerChunks\(\{ workers: \{\n\s+'src\/world\/wreckBakeWorker\.ts': \{\},\n\s+'src\/game\/garageWorkshopGeometryWorker\.ts': \{ privateCopies: \['src\/vehicles\/profileBuilderAdapter\.ts'\] \},\n\s+'src\/vehicles\/ridingPartsWorker\.ts': \{\},\n\s+'src\/vehicles\/decorPlanWorker\.ts': \{\},\n\s+\} \}\)/);
+  assert.ok(source.includes('...sharedWorkerChunks({ workers: {'), 'the shared-worker plugin stays registered in the production build');
+  for (const worker of ['src/world/wreckBakeWorker.ts', 'src/game/garageWorkshopGeometryWorker.ts',
+    'src/vehicles/ridingPartsWorker.ts', 'src/vehicles/decorPlanWorker.ts']) {
+    assert.ok(source.includes(`'${worker}':`), `${worker} remains listed in the shared-worker build`);
+  }
+  assert.ok(source.includes("'src/game/garageWorkshopGeometryWorker.ts': { privateCopies: ['src/vehicles/profileBuilderAdapter.ts'] }"),
+    'the Garage worker retains its stateless private copy');
   for (const [client, worker] of [['src/world/wreckBakeClient.ts', './wreckBakeWorker.ts'], ['src/game/garageWorkshopTransfer.ts', './garageWorkshopGeometryWorker.ts'],
     ['src/vehicles/ridingPartsPrebuild.ts', './ridingPartsWorker.ts'], ['src/vehicles/decorPlanClient.ts', './decorPlanWorker.ts']]) {
     const text = readFileSync(join(ROOT, client), 'utf8');

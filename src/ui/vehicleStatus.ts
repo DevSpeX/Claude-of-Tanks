@@ -117,7 +117,7 @@ export function createVehicleStatusStrip() {
       if(cell.button.hidden!==hidden){cell.button.hidden=hidden;changed=true;if(hidden)tooltip.hide();}
       if(!hidden)paintCell(cell,i,overflow&&i===visible-1);
     }
-    if(changed)window.dispatchEvent(new Event('cot-hud-relayout'));
+    if(changed)window.dispatchEvent(typeof CustomEvent==='function'?new CustomEvent('cot-hud-relayout',{detail:{transient:true}}):new Event('cot-hud-relayout'));
   }
   // The chips that fit the room the strip may take (its panel, less the touch strip's --status-room-inset) at a chip's own
   // width, never the strip's own width: on touch the strip hugs its chips (hud.ts), so its width is what it already shows,

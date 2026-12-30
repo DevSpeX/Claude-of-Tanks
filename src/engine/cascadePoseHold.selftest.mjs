@@ -207,5 +207,34 @@ assert.doesNotMatch(lightingSource, /POSE_HOLD_|_holdBounds/, 'lighting.ts carri
 
 assert.match(lightingSource, /^import type \{ CascadePoseHold, ShadowStaticCache \} from '\.\/shadowStaticCache\.ts';$/m);
 
+// Wide-viewport sunset regression (1280x577, elev 12 deg, az 135 deg): outer cascade lightFar >= 2600 prevents
+// Z-headroom collapse so micro-bob frames hold the pose instead of re-centring every frame.
+{
+  const wideCam = new THREE.PerspectiveCamera(60, 1280 / 577, 0.5, 4000);
+  wideCam.position.set(-178.21, 11.58, -365.93);
+  wideCam.quaternion.set(0.02539, 0.96888, 0.11225, -0.21917);
+  wideCam.updateMatrixWorld(true);
+  const wideScene = new THREE.Scene();
+  const el = THREE.MathUtils.degToRad(12), az = THREE.MathUtils.degToRad(135);
+  const sunToSky = new THREE.Vector3(-Math.cos(el) * Math.sin(az), Math.sin(el), -Math.cos(el) * Math.cos(az)).normalize();
+  const wideRig = createLighting(wideScene, wideCam, sunToSky);
+  wideRig.updateFrustums();
+  assert.ok(wideRig.csm.lights[3].shadow.camera.far >= 2600, `outer cascade far >= 2600 (got ${wideRig.csm.lights[3].shadow.camera.far})`);
+  const wRoot = new THREE.Group();
+  wRoot.userData.matrixTraversalFrozen = true;
+  wideScene.add(wRoot);
+  wideRig.update(false, 1 / 60);
+  for (let k = 0; k < 50 && !wideRig.getShadowTelemetry().staticCache; k++) await new Promise((r) => setTimeout(r, 10));
+  const wRec = () => wideRig.getShadowTelemetry().staticCache.poseHold.recentres[3] ?? 0;
+  wideRig.update(false, 1 / 60);
+  const start = wRec();
+  for (let f = 0; f < 10; f++) {
+    wideCam.position.y = 11.58 + Math.sin(f * 0.7) * 0.001;
+    wideCam.updateMatrixWorld(true);
+    wideRig.update(false, 1 / 60);
+  }
+  assert.ok(wRec() - start <= 2, `outer cascade holds pose under 1 mm sunset micro-bob (${start} -> ${wRec()})`);
+}
+
 console.log(`cascadePoseHold.selftest: ${stats.checked} cascade poses checked (${stats.held} held, ${stats.today} today's); `
   + `driving 100 m re-centres ${driving}, a full turn ${turning}`);

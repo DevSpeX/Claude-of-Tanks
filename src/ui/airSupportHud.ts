@@ -113,9 +113,12 @@ export function createAirSupportHud(parent: HTMLElement, bus: EventBus, notices:
   node('span', 'face face-up', label).textContent = t('airSupport.short.lower');
   view.addEventListener('click', () => bus.emit('ui:strikeViewToggle', {}));
   let seat: 'tray' | 'own' = 'own';
+  let trayEl: HTMLElement | null = null;
   /** The rest slot's seat: the tray's end on a desktop, its own place on a touch layout (or before the tray exists). */
   function seatDock(): void {
-    const tray = document.body.classList.contains('cot-touch-layout') ? null : parent.querySelector<HTMLElement>('.cot-shells');
+    const touch = document.body.classList.contains('cot-touch-layout');
+    if (!touch && (!trayEl || !trayEl.isConnected)) trayEl = parent.querySelector<HTMLElement>('.cot-shells');
+    const tray = touch ? null : trayEl;
     const want = tray ? 'tray' : 'own';
     if (want === seat) return;
     seat = want;

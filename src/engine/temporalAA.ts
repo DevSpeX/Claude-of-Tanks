@@ -208,6 +208,14 @@ export class TemporalAAPass extends Pass {
     this.convergedFrames = 0;
   }
 
+  setActiveViewport(width: number, height: number): void {
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    this.historyPrev.viewport.set(0, 0, w, h);
+    this.historyCur.viewport.set(0, 0, w, h);
+    this.material.uniforms.uTexel.value.set(1 / w, 1 / h);
+  }
+
   setSize(width: number, height: number): void {
     const w = Math.max(1, width);
     const h = Math.max(1, height);

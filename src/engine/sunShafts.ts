@@ -180,7 +180,7 @@ export class SunShaftsPass extends Pass {
   readonly output: THREE.WebGLRenderTarget;
   private readonly mask: THREE.WebGLRenderTarget;
   private readonly ping: THREE.WebGLRenderTarget;
-  private readonly maskMaterial: THREE.ShaderMaterial;
+  readonly maskMaterial: THREE.ShaderMaterial;
   private readonly blurMaterial: THREE.ShaderMaterial;
   private readonly quad: FullScreenQuad;
   private readonly camera: THREE.Camera;

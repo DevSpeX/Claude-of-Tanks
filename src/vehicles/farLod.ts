@@ -18,8 +18,8 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
-export const FAR_LOD_ENTER_M = 180;
-export const FAR_LOD_RETURN_M = 165;
+export const FAR_LOD_ENTER_M = 140;
+export const FAR_LOD_RETURN_M = 128;
 /**
  * (local-fps-265) The far LOD's running gear alone from nearer in: past GEAR_LOD_ENTER_M (back under GEAR_LOD_RETURN_M)
  * a battle build draws its wheel stations (farWheelsGeometry: one mesh on the hull) for the 9-13 instanced and batched
@@ -27,8 +27,8 @@ export const FAR_LOD_RETURN_M = 165;
  * FAR_LOD_ENTER_M. A road wheel is ~6 px tall at 90 m on a 720-line, 55-degree view: its hub, holes and bolts turning are
  * below a pixel there. The tracks, their bands and shoes draw as they are.
  */
-export const GEAR_LOD_ENTER_M = 90;
-export const GEAR_LOD_RETURN_M = 81;
+export const GEAR_LOD_ENTER_M = 60;
+export const GEAR_LOD_RETURN_M = 54;
 /** (draw-batching-287) From here to the far LOD a vehicle draws the parts its own paint can express as one draw
  * (nearHullDraw.ts): their detail, clustered at a quarter pixel where it takes over. */
 export const NEAR_HULL_ENTER_M = 30;
@@ -256,6 +256,8 @@ export function buildFarHull(
     const stand = new THREE.Mesh(clustered, material);
     stand.name = 'farLodHull';
     stand.visible = false;
+    stand.matrixAutoUpdate = false;
+    stand.matrixWorldAutoUpdate = false;
     stand.castShadow = false;
     stand.receiveShadow = meshes.some((mesh) => mesh.receiveShadow);
     stand.renderOrder = meshes[0].renderOrder;

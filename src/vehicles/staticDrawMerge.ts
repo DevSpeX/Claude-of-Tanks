@@ -262,6 +262,8 @@ function mergeRun(run: readonly Candidate[], index: number, disposables: Geometr
   const mesh = new THREE.Mesh(merged, first.material) as VehicleMesh;
   mesh.name = `staticMerge_${index}`;
   if (run[0].section) mesh.scale.copy(first.scale);
+  mesh.updateMatrix();
+  mesh.matrixAutoUpdate = false;
   mesh.castShadow = first.castShadow;
   mesh.receiveShadow = first.receiveShadow;
   mesh.renderOrder = first.renderOrder;

@@ -35,3 +35,13 @@ export function setStyle(element: HTMLElement, name: string, value: string): voi
 export function setDisabled(element: HTMLButtonElement | HTMLInputElement, disabled: boolean): void {
   if (element.disabled !== disabled) element.disabled = disabled;
 }
+
+/** Toggle a class only when its presence differs. */
+export function setClass(element: Element, name: string, on: boolean): void {
+  if (element.classList.contains(name) !== on) element.classList.toggle(name, on);
+}
+
+/** Toggle a boolean attribute only when its presence differs. */
+export function setBoolAttr(element: Element, name: string, on: boolean): void {
+  if (element.hasAttribute(name) !== on) element.toggleAttribute(name, on);
+}

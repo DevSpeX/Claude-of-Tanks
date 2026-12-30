@@ -65,6 +65,7 @@ import {
 } from './quality.ts';
 import {
   baseDynamicScale,
+  cappedPixelRatio,
   carriedDynamicScale,
   dynamicScaleFloor,
   dynamicScaleHold,
@@ -74,6 +75,7 @@ import {
   reconstructionSharpness,
   type ReconstructionMode,
 } from './renderScalePolicy.ts';
+import { createDynamicViewportScale, patchFsrUpscalePass, syncFsrViewportUniforms } from './dynamicViewportScale.ts';
 import {
   adaptiveFrameSeconds,
   AdaptiveQualityPolicy,
@@ -830,6 +832,7 @@ const FSR_RCAS_FRAG = /* glsl */ `
 class FsrUpscalePass extends Pass {
   readonly outputSize: THREE.Vector2;
   readonly inputSize: THREE.Vector2;
+  readonly inputViewport = new THREE.Vector2(0, 0);
   mode: ReconstructionMode;
   inputScale: number;
   /** Temporal AA has settled the sub-pixel sparkle: RCAS may lift to its temporal floor (2026-09-13). */
@@ -880,6 +883,10 @@ class FsrUpscalePass extends Pass {
       depthTest: false, depthWrite: false, blending: THREE.NoBlending, toneMapped: false,
     });
     this.quad = new FullScreenQuad(this.easuMaterial);
+    patchFsrUpscalePass(this.easuMaterial, this.rcasMaterial, this.copyMaterial);
+  }
+  setInputViewport(width: number, height: number): void {
+    this.inputViewport.set(Math.max(0, Math.round(width)), Math.max(0, Math.round(height)));
   }
   setOutputSize(width: number, height: number): void {
     const w = Math.max(1, Math.round(width)), h = Math.max(1, Math.round(height));
@@ -959,12 +966,15 @@ class FsrUpscalePass extends Pass {
     writeBuffer: THREE.WebGLRenderTarget,
     readBuffer: THREE.WebGLRenderTarget,
   ): void {
-    const inW = readBuffer.width, inH = readBuffer.height;
+    const bufW = readBuffer.width, bufH = readBuffer.height;
+    const inW = this.inputViewport.x > 0 ? Math.min(bufW, this.inputViewport.x) : bufW;
+    const inH = this.inputViewport.y > 0 ? Math.min(bufH, this.inputViewport.y) : bufH;
     const outW = this.outputSize.x, outH = this.outputSize.y;
     const upscale = inW !== outW || inH !== outH;
     const inputScale = upscale ? Math.min(inW / outW, inH / outH) : 1;
     const mode = reconstructionMode(inputScale, this.rcasMinScale);
     const applyRcas = mode.includes('rcas');
+    syncFsrViewportUniforms(this.easuMaterial, this.rcasMaterial, this.copyMaterial, bufW, bufH, inW, inH, upscale);
     this.inputSize.set(inW, inH);
     this.inputScale = inputScale;
     this.mode = mode;
@@ -2432,6 +2442,7 @@ export function createPost(
   // reprojects pdRenderTarget into a ping-pong history, then reproduces the
   // two-step Default composition (copy + multiply-blend) fed by the history.
   let resetTemporalAoHistory = (): void => {};
+  let gtaoEma!: { mat: THREE.ShaderMaterial; prev: THREE.WebGLRenderTarget; cur: THREE.WebGLRenderTarget };
   {
     if (GTAOPass.OUTPUT.Off !== -1 || GTAOPass.OUTPUT.Default !== 0) {
       throw new Error('post.ts: GTAOPass.OUTPUT enum changed — re-verify the ao-boil r3 render wrapper');
@@ -2570,6 +2581,7 @@ export function createPost(
       this._renderPass(renderer2, this.blendMaterial, this.renderToScreen ? null : writeBuffer);
       const t = emaPrev; emaPrev = emaCur; emaCur = t;
     };
+    gtaoEma = { mat: emaMat, prev: emaPrev, cur: emaCur };
     gtao.enabled = preset.aoScale > 0;
   }
   // NOTE: the old `userData.aoExclude` hide/restore wrapper is gone — it only
@@ -2705,6 +2717,7 @@ export function createPost(
     const at = composer.passes.indexOf(smaaSlot);
     composer.removePass(smaaSlot);
     composer.insertPass(smaa, at);
+    dynViewport.attachSmaa(smaa);
   });
 
   // 6. Native-output spatial reconstruction. SMAA first resolves the geometric
@@ -2737,13 +2750,12 @@ export function createPost(
     };
   }
 
-  // --- Quality-aware sizing --------------------------------------------------
-  // The composer's pixel ratio is the renderer's, CAPPED by the preset
-  // (render scale). Every buffer in the chain — scene HDR target, its private
-  // DepthTexture, GTAO (further scaled above), bloom, SMAA — follows through
-  // EffectComposer.setSize; the final renderToScreen pass reconstructs with
-  // FSR1 at the native-resolution canvas, so the DOM/canvas HUD keeps full
-  // sharpness and only the 3D frame pays the reduced raster cost.
+  // --- Quality-aware sizing (zero-reallocation dynamic viewport scaling) ----
+  // Targets stay allocated at the preset cap (`cappedPixelRatio`). Dynamic
+  // scale updates target viewports and UV sub-rectangles via `dynViewport`.
+  const dynViewport = createDynamicViewportScale({ composer, sceneAA, aerial, gtao, emaMat: gtaoEma.mat,
+    emaTargets: [gtaoEma.prev, gtaoEma.cur], lateFx, taa, bloom, sunShafts, lensFlare, grade, smaaSlot, upscaler,
+    resetTemporalAoHistory });
   let cssW = 0;
   let cssH = 0;
   /** The canvas's own CSS size (the public setSize): a split screen sizes the chain to one view and gives it back. */
@@ -2814,9 +2826,8 @@ export function createPost(
   //  - DPR-1 FENCE: native-density desktop output never falls below 1.0. AO
   //    relief and the preset tier handle pressure there; a supposedly adaptive
   //    system must not trade the whole picture for sub-native blur.
-  //  - STEPPED + RATE-LIMITED, not a per-frame lerp: every ratio change
-  //    reallocates the whole composer chain (scene HDR target, GTAO, bloom,
-  //    SMAA); steps of ~0.09 at most once per 1.5 s.
+  //  - STEPPED + RATE-LIMITED, not a per-frame lerp: steps of ~0.09 at most
+  //    once per 1.5 s (viewport scaling avoids target reallocation).
   //  - HUD/DOM stays native-crisp: only the composer's internal buffers
   //    scale; the final pass upscales (linear-filtered buffers) to the
   //    untouched canvas.
@@ -2923,38 +2934,26 @@ export function createPost(
   function applySize(w: number, h: number): void {
     cssW = w;
     cssH = h;
-    const renderScale = internalPixelRatio(
-      renderer.getPixelRatio(),
-      preset,
-      qualityPolicy.dynamicScale,
-    );
-    const next = { width: w, height: h, ratio: renderScale,
-      aoScale: preset.aoScale, bloomScale: preset.bloomScale || 1,
-      samples: msaaSamples, info: renderer.info, ready: true };
+    const cappedRatio = cappedPixelRatio(renderer.getPixelRatio(), preset);
+    const renderScale = internalPixelRatio(renderer.getPixelRatio(), preset, qualityPolicy.dynamicScale);
+    const next = { width: w, height: h, ratio: cappedRatio, aoScale: preset.aoScale,
+      bloomScale: preset.bloomScale || 1, samples: msaaSamples, info: renderer.info, ready: true };
     const previous = appliedSize;
     // A partial/throwing transaction must be retried, never published as warm.
     appliedSize = null;
-    const ratioChanged = !previous || previous.ratio !== renderScale;
+    const ratioChanged = !previous || previous.ratio !== cappedRatio;
     const sizeChanged = !previous || previous.width !== w || previous.height !== h;
     const passesChanged = !previous?.ready || previous.aoScale !== next.aoScale
       || previous.bloomScale !== next.bloomScale || previous.samples !== next.samples
       || previous.info !== next.info;
-    // Public setPixelRatio already sizes the whole chain at its current CSS
-    // dimensions. Only a simultaneous CSS change needs the second traversal.
-    if (ratioChanged) composer.setPixelRatio(renderScale);
+    // Public setPixelRatio already sizes the whole chain at its current CSS dimensions.
+    if (ratioChanged) composer.setPixelRatio(cappedRatio);
     if (sizeChanged || (!ratioChanged && passesChanged)) composer.setSize(w, h);
     renderer.domElement.dataset.renderScale = renderScale.toFixed(3);
     renderer.domElement.dataset.dynScale = qualityPolicy.dynamicScale.toFixed(3);
-    // Keep the screen-space helpers in step with both internal/native sizes.
-    // The firefly clamp taps the COMPOSER buffer (the aerial pass' own input);
-    // FSR is the to-screen pass — the governor may shrink the chain, while
-    // reconstruction always lands on exact native canvas pixels.
-    aerial.uniforms.uInvSize.value.set(
-      1 / Math.max(1, Math.round(w * renderScale)),
-      1 / Math.max(1, Math.round(h * renderScale)));
+    dynViewport.apply(w, h, cappedRatio, renderScale);
     const native = renderer.getDrawingBufferSize(_nativeSize);
-    if (viewOutput) upscaler.setOutputSize(viewOutput.width, viewOutput.height);
-    else upscaler.setOutputSize(native.x, native.y);
+    upscaler.setOutputSize(viewOutput ? viewOutput.width : native.x, viewOutput ? viewOutput.height : native.y);
     appliedSize = next;
   }
   function applyAdaptiveQualityAction(action: AdaptiveQualityAction): void {
@@ -3090,6 +3089,7 @@ export function createPost(
   }
 
   function updateAerialZoom(): void {
+    dynViewport.syncForFrame(composer.passes);
     aerial.uniforms.uNear.value = camera.near;
     aerial.uniforms.uFar.value = camera.far;
     const fovScale = camera.fov < AERIAL_ZOOM_FOV
@@ -3361,7 +3361,7 @@ export function createPost(
     updateAerialZoom();
     updateOutputGrade();
     grade.uniforms.uThermal.value = camera.userData.sensorVision ?? (camera.userData.thermalFlight === true ? (camera.userData.flightVision ?? 1) : 0);
-    grade.uniforms.uThermalPixel.value.set(1/sceneTarget.width,1/sceneTarget.height);
+    grade.uniforms.uThermalPixel.value.set(1 / (sceneTarget.viewport?.z || sceneTarget.width), 1 / (sceneTarget.viewport?.w || sceneTarget.height));
     // (2026-10-05, the gauntlet's wave 93 on Whiteout: "soft dark-grey blotches stain the snowfield ... cloud shadows that a
     // solid overcast cannot cast"): the world-anchored patchiness follows no cloud — under a closed deck it goes, by the
     // light model's overcast
@@ -3384,7 +3384,7 @@ export function createPost(
     const jittered = taa.enabled;
     if (jittered) {
       const [jx, jy] = taaJitterOffset(taaFrame++);
-      applyProjectionJitter(camera.projectionMatrix, jx, jy, sceneTarget.width, sceneTarget.height);
+      applyProjectionJitter(camera.projectionMatrix, jx, jy, sceneTarget.viewport?.z || sceneTarget.width, sceneTarget.viewport?.w || sceneTarget.height);
       camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
     }
     if (canonicalPrefix) sceneAA.beginMatrixFrame(renderer);

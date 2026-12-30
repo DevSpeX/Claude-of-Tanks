@@ -297,9 +297,11 @@ export function createNearVehicleShadowPolicy(options: NearVehicleShadowPolicyOp
       // (battle-spikes-253) the merged casters cast the opaque detail they cover; the rest casts mesh by mesh
       const set = mergeNow ? merged.get(entry.root) ?? null : null;
       if (set) { attachMergedHullCasters(set); attached.push(set); }
+      const skipFarGear = !reducedNow && (cascadeIndex >= 1 || entry.depth > NEAR_CASCADE_GEAR_DETAIL_MAX_DEPTH_M);
       for (const mesh of detail.detail) {
         if (set?.covered.has(mesh)) continue;
         if (mesh.castShadow || (reducedNow && !isReducedMesh(mesh))) continue;
+        if (skipFarGear ? FAR_CASCADE_SKIP_GEAR_NAMES.has(mesh.name) : (!reducedNow && NEAR_CASCADE_SKIP_GEAR_NAMES.has(mesh.name))) continue;
         flipped.push({ object: mesh, castShadow: mesh.castShadow, visible: mesh.visible });
         mesh.castShadow = true;
       }
@@ -339,6 +341,16 @@ export const NEAR_SHADOW_DETAIL_NAMES: ReadonlySet<string> = new Set([
 export const NEAR_SHADOW_REDUCED_NAMES: ReadonlySet<string> = new Set([
   'hull', 'turret', 'gun', 'gearTrackBandL', 'gearTrackBandR', 'gearRoadWheelDiscs', 'gearRoadWheelTires', 'gearTrackPadsSimplified',
 ]);
+/** Sub-texel / skirt-occluded running-gear meshes omitted even in cascade 0 (tucked behind track guards/sprockets). */
+const NEAR_CASCADE_SKIP_GEAR_NAMES: ReadonlySet<string> = new Set([
+  'gearReturnRollerTires', 'gearReturnRollerDiscs', 'gearEndWheelHardware',
+]);
+/** Running-gear detail omitted in cascade >= 1 (12+ cm texels) or beyond 35 m depth (hull + track bands carry the silhouette). */
+const FAR_CASCADE_SKIP_GEAR_NAMES: ReadonlySet<string> = new Set([
+  'gearRoadWheelTires', 'gearRoadWheelDiscs', 'gearReturnRollerTires', 'gearReturnRollerDiscs',
+  'gearEndWheelBody', 'gearEndWheelHardware', 'gearTrackPadsSimplified',
+]);
+const NEAR_CASCADE_GEAR_DETAIL_MAX_DEPTH_M = 35;
 const isReducedMesh = (mesh: Object3D): boolean => NEAR_SHADOW_REDUCED_NAMES.has(mesh.name);
 /** Detail sets are capped so a hull never adds more than this many shadow draws to its cascade. */
 export const NEAR_SHADOW_DETAIL_MAX_MESHES = 28;

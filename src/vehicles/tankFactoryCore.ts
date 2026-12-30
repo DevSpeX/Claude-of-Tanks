@@ -1941,17 +1941,28 @@ function installFixedDepth(object: VehicleMesh, materials: THREE.Material[], dep
   };
 }
 
+const DEFAULT_BEFORE_RENDER = THREE.Object3D.prototype.onBeforeRender;
+const DEFAULT_AFTER_RENDER = THREE.Object3D.prototype.onAfterRender;
+
 /** One draw's ground reference around its render hooks (installVehicleGroundReference; the far LOD's stand-ins). */
 function wrapVehicleGround(object: THREE.Object3D, root: THREE.Object3D): void {
   const before = object.onBeforeRender, after = object.onAfterRender;
-  object.onBeforeRender = function vehicleGroundBefore(...args: Parameters<THREE.Object3D['onBeforeRender']>) {
-    setVehicleGroundFromRoot(root);
-    before.apply(this, args);
-  };
-  object.onAfterRender = function vehicleGroundAfter(...args: Parameters<THREE.Object3D['onAfterRender']>) {
-    after.apply(this, args);
-    resetVehicleGround();
-  };
+  const hasBefore = typeof before === 'function' && before !== DEFAULT_BEFORE_RENDER;
+  const hasAfter = typeof after === 'function' && after !== DEFAULT_AFTER_RENDER;
+  object.onBeforeRender = hasBefore
+    ? function vehicleGroundBefore(this: THREE.Object3D, renderer, scene, camera, geometry, material, group) {
+      setVehicleGroundFromRoot(root);
+      before.call(this, renderer, scene, camera, geometry, material, group);
+    }
+    : function vehicleGroundBeforeOnly() {
+      setVehicleGroundFromRoot(root);
+    };
+  object.onAfterRender = hasAfter
+    ? function vehicleGroundAfter(this: THREE.Object3D, renderer, scene, camera, geometry, material, group) {
+      after.call(this, renderer, scene, camera, geometry, material, group);
+      resetVehicleGround();
+    }
+    : resetVehicleGround;
 }
 
 function collectCoplanarDepthLayers(root: THREE.Object3D): CoplanarLayerRecord[] {
@@ -11428,6 +11439,8 @@ export function* createTankRuntimeSteps(
       gear = new THREE.Mesh(geometry, [tyre, paint]);
       gear.name = 'farLodRunningGear';
       gear.visible = false;
+      gear.matrixAutoUpdate = false;
+      gear.matrixWorldAutoUpdate = false;
       gear.castShadow = false;
       gear.receiveShadow = true;
       gear.userData.farLod = true;
@@ -11547,6 +11560,8 @@ export function* createTankRuntimeSteps(
         const alone = new THREE.Mesh(piece.geometry, piece.material);
         alone.name = 'farLodRunningGearPart';
         alone.visible = false;
+        alone.matrixAutoUpdate = false;
+        alone.matrixWorldAutoUpdate = false;
         alone.castShadow = false;
         alone.receiveShadow = gear.receiveShadow;
         alone.userData.farLod = true;
@@ -11616,8 +11631,8 @@ export function* createTankRuntimeSteps(
     if (!farLod) return;
     const merged = farLod.draw !== null && farHullDrawEnabled();
     const shown = new Set<THREE.Object3D>(merged ? farLod.drawn : farLod.meshes);
-    for (const mesh of farLod.meshes) mesh.visible = shown.has(mesh);
-    for (const mesh of farLod.extra) mesh.visible = shown.has(mesh);
+    for (const mesh of farLod.meshes) { const vis = shown.has(mesh); const was = mesh.visible; mesh.visible = vis; mesh.matrixWorldAutoUpdate = vis; if (vis && !was) mesh.updateMatrixWorld(true); }
+    for (const mesh of farLod.extra) { const vis = shown.has(mesh); const was = mesh.visible; mesh.visible = vis; mesh.matrixWorldAutoUpdate = vis; if (vis && !was) mesh.updateMatrixWorld(true); }
     farLod.draw?.parkLive(merged);
   };
   // (draw-batching-287) from 30 m to the far LOD, half the parts as one draw (nearHullDraw.ts)
@@ -11653,8 +11668,8 @@ export function* createTankRuntimeSteps(
       unparkFarLod?.();
       unparkFarLod = null;
       if (farLod) {
-        for (const mesh of farLod.meshes) mesh.visible = false;
-        for (const mesh of farLod.extra) mesh.visible = false;
+        for (const mesh of farLod.meshes) { mesh.visible = false; mesh.matrixWorldAutoUpdate = false; }
+        for (const mesh of farLod.extra) { mesh.visible = false; mesh.matrixWorldAutoUpdate = false; }
         farLod.draw?.parkLive(false);
       }
       // (the gear stage keeps its wheel stations; the wheel layers go back under its own park, whichever stage parked
@@ -11663,6 +11678,8 @@ export function* createTankRuntimeSteps(
         unparkGearLod?.();
         unparkGearLod = parkDraws(farLod.gearParked);
         farLod.gear.visible = true;
+        farLod.gear.matrixWorldAutoUpdate = true;
+        farLod.gear.updateMatrixWorld(true);
       }
       gearForceUpdate = true;
     }
@@ -11684,11 +11701,13 @@ export function* createTankRuntimeSteps(
       unparkGearLod = parkDraws(farLod.gearParked);
       // (far-hull-273) under the full far LOD the one far hull draw may carry the gear
       farLod.gear.visible = true;
+      farLod.gear.matrixWorldAutoUpdate = true;
+      farLod.gear.updateMatrixWorld(true);
       if (farLodActive) showFarLodDraws();
     } else {
       unparkGearLod?.();
       unparkGearLod = null;
-      if (farLod?.gear && !farLodActive) farLod.gear.visible = false;
+      if (farLod?.gear && !farLodActive) { farLod.gear.visible = false; farLod.gear.matrixWorldAutoUpdate = false; }
       gearForceUpdate = true;
     }
     gearLodActive = on;
@@ -12249,63 +12268,60 @@ export function* createTankRuntimeSteps(
       // visual's own spring (audit M9). A presentation state is a read-only,
       // allocation-free interpolated view used for transforms and running-gear phase.
       const renderState = presentationState || state;
-      const syncFromStateAssemblyStage1 = (): void => {
-        if (battleDetailGroups.length) {
-          // Hysteresis keeps a bot hovering at the handoff from churning scene
-          // children. Undefined distance is an inspection/cinematic contract:
-          // studio, staged shots and killcam ghosts always restore exact detail.
-          const shouldAttach = viewDistM === undefined
-            || (battleDetailsAttached ? viewDistM < 122 : viewDistM < 96);
-          setBattleDetailsAttached(shouldAttach);
-        }
-        let detailChanged = false;
-        if (mobileDetailObjects.length) {
-          // Hysteresis prevents tiny cosmetics from toggling when a vehicle
-          // hovers around the handoff. Callers without a battle-camera distance
-          // are inspection contexts (garage/studio/killcam) and keep all detail.
-          const shouldShow = viewDistM === undefined
-            || (mobileDetailsVisible ? viewDistM < 66 : viewDistM < 52);
-          if (shouldShow !== mobileDetailsVisible) {
-            mobileDetailsVisible = shouldShow;
-            detailChanged = true;
-            for (const record of mobileDetailObjects) {
-              record.object.visible = record.baseVisible && shouldShow;
-            }
+      if (battleDetailGroups.length) {
+        // Hysteresis keeps a bot hovering at the handoff from churning scene
+        // children. Undefined distance is an inspection/cinematic contract:
+        // studio, staged shots and killcam ghosts always restore exact detail.
+        const shouldAttach = viewDistM === undefined
+          || (battleDetailsAttached ? viewDistM < 122 : viewDistM < 96);
+        setBattleDetailsAttached(shouldAttach);
+      }
+      let detailChanged = false;
+      if (mobileDetailObjects.length) {
+        // Hysteresis prevents tiny cosmetics from toggling when a vehicle
+        // hovers around the handoff. Callers without a battle-camera distance
+        // are inspection contexts (garage/studio/killcam) and keep all detail.
+        const shouldShow = viewDistM === undefined
+          || (mobileDetailsVisible ? viewDistM < 66 : viewDistM < 52);
+        if (shouldShow !== mobileDetailsVisible) {
+          mobileDetailsVisible = shouldShow;
+          detailChanged = true;
+          for (const record of mobileDetailObjects) {
+            record.object.visible = record.baseVisible && shouldShow;
           }
         }
-        if (farMergeRuns.length) {
-          // (perf-250) the far copies past FAR_MERGE_ENTER_M of screen-equivalent distance; the parts themselves, the
-          // identity build to the byte, nearer, in every inspection context (no distance: the killcam, the Garage, the
-          // Studio) and on a wreck
-          const far = viewDistM !== undefined && !destroyed
-            && (farMergeMode.far ? viewDistM >= FAR_MERGE_RETURN_M : viewDistM >= FAR_MERGE_ENTER_M);
-          if (far !== farMergeMode.far || detailChanged) applyFarMerge(far);
+      }
+      if (farMergeRuns.length) {
+        // (perf-250) the far copies past FAR_MERGE_ENTER_M of screen-equivalent distance; the parts themselves, the
+        // identity build to the byte, nearer, in every inspection context (no distance: the killcam, the Garage, the
+        // Studio) and on a wreck
+        const far = viewDistM !== undefined && !destroyed
+          && (farMergeMode.far ? viewDistM >= FAR_MERGE_RETURN_M : viewDistM >= FAR_MERGE_ENTER_M);
+        if (far !== farMergeMode.far || detailChanged) applyFarMerge(far);
+      }
+      if (farLodEnabled) {
+        // (perf-255) the far LOD past FAR_LOD_ENTER_M of screen-equivalent distance (back under FAR_LOD_RETURN_M); never
+        // with no distance (an inspection view) or on a wreck
+        const far = viewDistM !== undefined && !destroyed
+          && (farLodActive ? viewDistM >= FAR_LOD_RETURN_M : viewDistM >= FAR_LOD_ENTER_M);
+        // (the far LOD, its wheel stations too, is built from the parts on the camera's layer)
+        if (far ? !farLodActive : !farLod && viewDistM !== undefined && viewDistM >= GEAR_LOD_ENTER_M) nearHull.stop();
+        if (far !== farLodActive) setFarLod(far);
+        // (far-hull-273) the one far hull draw: built a slice a frame after the stand-ins (one vehicle at a time), then
+        // taking its live pieces' edits in, outside the render
+        if (farLodActive && farLod && farHullDrawEnabled()) {
+          if (!farLod.drawTried) {
+            stepFarHullDraw(farLod);
+          } else farLod.draw?.update();
         }
-        if (farLodEnabled) {
-          // (perf-255) the far LOD past FAR_LOD_ENTER_M of screen-equivalent distance (back under FAR_LOD_RETURN_M); never
-          // with no distance (an inspection view) or on a wreck
-          const far = viewDistM !== undefined && !destroyed
-            && (farLodActive ? viewDistM >= FAR_LOD_RETURN_M : viewDistM >= FAR_LOD_ENTER_M);
-          // (the far LOD, its wheel stations too, is built from the parts on the camera's layer)
-          if (far ? !farLodActive : !farLod && viewDistM !== undefined && viewDistM >= GEAR_LOD_ENTER_M) nearHull.stop();
-          if (far !== farLodActive) setFarLod(far);
-          // (far-hull-273) the one far hull draw: built a slice a frame after the stand-ins (one vehicle at a time), then
-          // taking its live pieces' edits in, outside the render
-          if (farLodActive && farLod && farHullDrawEnabled()) {
-            if (!farLod.drawTried) {
-              stepFarHullDraw(farLod);
-            } else farLod.draw?.update();
-          }
-          // (local-fps-265) the wheel stations alone from GEAR_LOD_ENTER_M (back under GEAR_LOD_RETURN_M), under the same
-          // terms: never in an inspection view or on a wreck
-          const gearFar = viewDistM !== undefined && !destroyed
-            && (gearLodActive ? viewDistM >= GEAR_LOD_RETURN_M : viewDistM >= GEAR_LOD_ENTER_M);
-          if (gearFar !== gearLodActive) setGearLod(gearFar);
-          nearHull.sync(viewDistM, !destroyed && !farLodActive, detailVisible);
-        }
-        root.position.copy(renderState.pos);
-      };
-      syncFromStateAssemblyStage1();
+        // (local-fps-265) the wheel stations alone from GEAR_LOD_ENTER_M (back under GEAR_LOD_RETURN_M), under the same
+        // terms: never in an inspection view or on a wreck
+        const gearFar = viewDistM !== undefined && !destroyed
+          && (gearLodActive ? viewDistM >= GEAR_LOD_RETURN_M : viewDistM >= GEAR_LOD_ENTER_M);
+        if (gearFar !== gearLodActive) setGearLod(gearFar);
+        nearHull.sync(viewDistM, !destroyed && !farLodActive, detailVisible);
+      }
+      root.position.copy(renderState.pos);
       // r5 fx-clock advancement for the SELF-TIMED timelines (recoil, pop,
       // wreck char/embers): see the lastFxS note above. adv == dt live;
       // adv == 0 while the shared clock is pinned; adv == the pinned step
@@ -12313,70 +12329,61 @@ export function* createTankRuntimeSteps(
       // stepped jump can never replay minutes of cooldown.
       const nowFx = fxNow();
       let adv = dt;
-      const syncFromStateAssemblyStage2 = (): void => {
-        if (nowFx !== null) {
-          adv = lastFxS === null ? 0 : Math.min(Math.max(nowFx - lastFxS, 0), 8);
-          lastFxS = nowFx;
-        }
-      };
-      syncFromStateAssemblyStage2();
+      if (nowFx !== null) {
+        adv = lastFxS === null ? 0 : Math.min(Math.max(nowFx - lastFxS, 0), 8);
+        lastFxS = nowFx;
+      }
       // Turn-lean sway: the hull banks INTO speed × yaw-rate (visual layer on
       // top of the sim's 4-corner attitude spring).
       const swayTarget = destroyed ? 0
         : Math.max(-0.10, Math.min(0.10, renderState.yawRate * renderState.speed * 0.035));
-      const syncFromStateGunStage1 = (): void => {
-        sway += (swayTarget - sway) * (1 - Math.exp(-Math.max(0, dt) / 0.158));
-        // Gun-fire hull rock: recoil reaction fed through the flinch spring —
-        // firing pitches the hull 2-3 deg away from the gun azimuth then
-        // settles (r5: the 1.2 magnitude was imperceptible from third person).
-        if (recoilPending) {
-          recoilPending = false;
-          if (!destroyed) {
-            const yawW = renderState.yaw + renderState.turretYaw;
-            // r5: 2.6 -> 3.4 — the fire rock-back must survive 2-3 frames at 60
-            // fps from a profile camera (r4: no hull reaction visible post-shot)
-            // r5: 3.4 -> 4.4 — the shot must visibly compress the rear
-            // suspension ~2-3 deg for ~0.4 s from 13 m side-on (r4 minor:
-            // "no perceptible rock/pitch between 17 ms and 300 ms")
-            const mag = 4.4 * Math.min(1.4, ((spec.gun && spec.gun.caliberMm) || 100) / 100)
-              * recoilPendingScale;
-            visual.hitFlinch(-Math.sin(yawW), -Math.cos(yawW), mag, state.yaw);
-            // §5.362 tubeless mounts (casemate hull-printed cannons): the
-            // recuperator stroke is suppressed (recoilHasTube), so the chassis
-            // carries its share — a second, smaller impulse stacks past the
-            // per-call flinch cap (S-tank rigid-mount read: the whole vehicle
-            // recoils).
-            if (!recoilHasTube) {
-              visual.hitFlinch(-Math.sin(yawW), -Math.cos(yawW), mag * 0.6, state.yaw);
-            }
+      sway += (swayTarget - sway) * (1 - Math.exp(-Math.max(0, dt) / 0.158));
+      // Gun-fire hull rock: recoil reaction fed through the flinch spring —
+      // firing pitches the hull 2-3 deg away from the gun azimuth then
+      // settles (r5: the 1.2 magnitude was imperceptible from third person).
+      if (recoilPending) {
+        recoilPending = false;
+        if (!destroyed) {
+          const yawW = renderState.yaw + renderState.turretYaw;
+          // r5: 2.6 -> 3.4 — the fire rock-back must survive 2-3 frames at 60
+          // fps from a profile camera (r4: no hull reaction visible post-shot)
+          // r5: 3.4 -> 4.4 — the shot must visibly compress the rear
+          // suspension ~2-3 deg for ~0.4 s from 13 m side-on (r4 minor:
+          // "no perceptible rock/pitch between 17 ms and 300 ms")
+          const mag = 4.4 * Math.min(1.4, ((spec.gun && spec.gun.caliberMm) || 100) / 100)
+            * recoilPendingScale;
+          visual.hitFlinch(-Math.sin(yawW), -Math.cos(yawW), mag, state.yaw);
+          // §5.362 tubeless mounts (casemate hull-printed cannons): the
+          // recuperator stroke is suppressed (recoilHasTube), so the chassis
+          // carries its share — a second, smaller impulse stacks past the
+          // per-call flinch cap (S-tank rigid-mount read: the whole vehicle
+          // recoils).
+          if (!recoilHasTube) {
+            visual.hitFlinch(-Math.sin(yawW), -Math.cos(yawW), mag * 0.6, state.yaw);
           }
-          recoilPendingScale = 1;
         }
-      };
-      syncFromStateGunStage1();
+        recoilPendingScale = 1;
+      }
       // Hit-flinch: caliber-scaled damped rock layered onto pitch/roll, the
       // visual's own spring (audit M9) stepped on the fx clock like the other
       // self-timed timelines, in steps short enough to stay stable.
-      const syncFromStateAssemblyStage3 = (): void => {
-        if (pendFlinchPV !== 0 || pendFlinchRV !== 0) {
-          flinchPV += pendFlinchPV;
-          flinchRV += pendFlinchRV;
-          pendFlinchPV = pendFlinchRV = 0;
+      if (pendFlinchPV !== 0 || pendFlinchRV !== 0) {
+        flinchPV += pendFlinchPV;
+        flinchRV += pendFlinchRV;
+        pendFlinchPV = pendFlinchRV = 0;
+      }
+      let left = Math.min(Math.max(0, adv), FLINCH_MAX_ADVANCE_S);
+      while (left > 1e-9 && (flinchP !== 0 || flinchR !== 0 || flinchPV !== 0 || flinchRV !== 0)) {
+        const h = Math.min(left, FLINCH_MAX_STEP_S);
+        left -= h;
+        flinchPV += (-FLINCH_W * FLINCH_W * flinchP - 2 * FLINCH_Z * FLINCH_W * flinchPV) * h;
+        flinchP += flinchPV * h;
+        flinchRV += (-FLINCH_W * FLINCH_W * flinchR - 2 * FLINCH_Z * FLINCH_W * flinchRV) * h;
+        flinchR += flinchRV * h;
+        if (Math.abs(flinchP) + Math.abs(flinchPV) + Math.abs(flinchR) + Math.abs(flinchRV) < 1e-4) {
+          flinchP = flinchR = flinchPV = flinchRV = 0;
         }
-        let left = Math.min(Math.max(0, adv), FLINCH_MAX_ADVANCE_S);
-        while (left > 1e-9 && (flinchP !== 0 || flinchR !== 0 || flinchPV !== 0 || flinchRV !== 0)) {
-          const h = Math.min(left, FLINCH_MAX_STEP_S);
-          left -= h;
-          flinchPV += (-FLINCH_W * FLINCH_W * flinchP - 2 * FLINCH_Z * FLINCH_W * flinchPV) * h;
-          flinchP += flinchPV * h;
-          flinchRV += (-FLINCH_W * FLINCH_W * flinchR - 2 * FLINCH_Z * FLINCH_W * flinchRV) * h;
-          flinchR += flinchRV * h;
-          if (Math.abs(flinchP) + Math.abs(flinchPV) + Math.abs(flinchR) + Math.abs(flinchRV) < 1e-4) {
-            flinchP = flinchR = flinchPV = flinchRV = 0;
-          }
-        }
-      };
-      syncFromStateAssemblyStage3();
+      }
       // r5 terrain-contact gate: the rock/settle suspension spring is now
       // integrated by the SIM (movement.ts state._susp — the same spring,
       // same constants, stepped once per fixed sim tick) so the terrain
@@ -12385,98 +12392,92 @@ export function* createTankRuntimeSteps(
       // rate != 60 fps and re-buried the tracks 5-10 cm. Read the sim's
       // values (guards: killcam ghosts / staged poses may pass states
       // without the mirror fields).
-      const syncFromStateAssemblyStage4 = (): void => {
-        if (!destroyed) {
-          // r6: read the sim spring, then amplify the transient for the
-          // RENDERED attitude only (SUSP_VIS_* above) so accel squat, brake
-          // dive and turn roll are readable at gameplay camera distances.
-          suspP = renderState._susp ? renderState._susp.p * SUSP_VIS_P : suspP;
-          suspR = renderState._susp ? renderState._susp.r * SUSP_VIS_R : suspR;
-          if (renderState._swayEst !== undefined) sway = renderState._swayEst * SWAY_VIS;
-          // NO height compensation here: movement.ts support-solves state.pos.y
-          // at the SAME amplified pose (SUSP_VIS_*/SWAY_VIS mirrored there) so
-          // the terrain-contact guarantee holds exactly at the rendered
-          // attitude — the old half-lift hack floated the whole contact patch
-          // 12-17 cm during full-speed turns (r1 drive gate evidence).
+      if (!destroyed) {
+        // r6: read the sim spring, then amplify the transient for the
+        // RENDERED attitude only (SUSP_VIS_* above) so accel squat, brake
+        // dive and turn roll are readable at gameplay camera distances.
+        suspP = renderState._susp ? renderState._susp.p * SUSP_VIS_P : suspP;
+        suspR = renderState._susp ? renderState._susp.r * SUSP_VIS_R : suspR;
+        if (renderState._swayEst !== undefined) sway = renderState._swayEst * SWAY_VIS;
+        // NO height compensation here: movement.ts support-solves state.pos.y
+        // at the SAME amplified pose (SUSP_VIS_*/SWAY_VIS mirrored there) so
+        // the terrain-contact guarantee holds exactly at the rendered
+        // attitude — the old half-lift hack floated the whole contact patch
+        // 12-17 cm during full-speed turns (r1 drive gate evidence).
+      }
+      root.rotation.set(-(renderState.visualPitch + suspP) + flinchP, renderState.yaw,
+        renderState.visualRoll + suspR + sway + flinchR, 'YXZ');
+      // the sim seated the tracks at the unrocked pose: the rock pivots the hull on them, not through the ground
+      flinchLift = flinchContactLift(-(renderState.visualPitch + suspP), renderState.visualRoll + suspR + sway);
+      if (flinchLift > 0) root.position.y = renderState.pos.y + flinchLift;
+      if (destroyed) {
+        // wreck: turret pose owned by the pop/settle animation, gun droops.
+        // r5: pop/char/embers advance by the FX CLOCK (adv), so stepped
+        // captures catch the arc mid-air and the char mid-spread.
+        if (popActive) { popT += adv; applyPop(); }
+        else if (turretDriver?.active) turretFlying = turretDriver.update(Math.max(0, wreckAge + adv), adv);
+        // r6 burn-front + ember drive: the whole wreck's char/glow rides the
+        // shared burn uniforms (see burnU note); (fx 8p) the front spreads out
+        // of the turret ring over seconds once the fire has taken hold
+        // (uBurnO/uBurnK, set at the kill), its edge glowing only near the
+        // fire, and its ember cracks flare as it reaches them and cool while
+        // the hull's heat (emberHeat) cools to nothing.
+        if (wreckAge >= 0) {
+          wreckAge += adv;
+          burnU.uBurnT.value = wreckAge;
+          turretRing.ramp(wreckAge);
+          const decay = Math.exp(-wreckAge / 8);
+          // r7: glow tau 1.5 -> 0.9 s — the fire-lit wash must collapse with
+          // the fireball; at 1.5 s it held the whole darker char uniform
+          // orange into the 2-3 s window (probe destroy_2_5s flood).
+          burnU.uBurnGlow.value = Math.exp(-wreckAge / 0.9) * (popActive || turretFlying ? 0.45 : 1.0);
+          burnU.uBurnEmber.value = emberHeat(wreckAge) * (0.65 + 0.35 * Math.sin(wreckAge * 2.4 + emberPhase));
+          // legacy shared-burnt fallback (non-standard materials only)
+          mats.burnt.emissiveIntensity = 0.035 + 0.55 * decay *
+            (0.55 + 0.45 * Math.sin(wreckAge * 2.4 + emberPhase));
         }
-        root.rotation.set(-(renderState.visualPitch + suspP) + flinchP, renderState.yaw,
-          renderState.visualRoll + suspR + sway + flinchR, 'YXZ');
-        // the sim seated the tracks at the unrocked pose: the rock pivots the hull on them, not through the ground
-        flinchLift = flinchContactLift(-(renderState.visualPitch + suspP), renderState.visualRoll + suspR + sway);
-        if (flinchLift > 0) root.position.y = renderState.pos.y + flinchLift;
-      };
-      syncFromStateAssemblyStage4();
-      const syncFromStateAssemblyStage5 = (): void => {
-        if (destroyed) {
-          // wreck: turret pose owned by the pop/settle animation, gun droops.
-          // r5: pop/char/embers advance by the FX CLOCK (adv), so stepped
-          // captures catch the arc mid-air and the char mid-spread.
-          if (popActive) { popT += adv; applyPop(); }
-          else if (turretDriver?.active) turretFlying = turretDriver.update(Math.max(0, wreckAge + adv), adv);
-          // r6 burn-front + ember drive: the whole wreck's char/glow rides the
-          // shared burn uniforms (see burnU note); (fx 8p) the front spreads out
-          // of the turret ring over seconds once the fire has taken hold
-          // (uBurnO/uBurnK, set at the kill), its edge glowing only near the
-          // fire, and its ember cracks flare as it reaches them and cool while
-          // the hull's heat (emberHeat) cools to nothing.
-          if (wreckAge >= 0) {
-            wreckAge += adv;
-            burnU.uBurnT.value = wreckAge;
-            turretRing.ramp(wreckAge);
-            const decay = Math.exp(-wreckAge / 8);
-            // r7: glow tau 1.5 -> 0.9 s — the fire-lit wash must collapse with
-            // the fireball; at 1.5 s it held the whole darker char uniform
-            // orange into the 2-3 s window (probe destroy_2_5s flood).
-            burnU.uBurnGlow.value = Math.exp(-wreckAge / 0.9) * (popActive || turretFlying ? 0.45 : 1.0);
-            burnU.uBurnEmber.value = emberHeat(wreckAge) * (0.65 + 0.35 * Math.sin(wreckAge * 2.4 + emberPhase));
-            // legacy shared-burnt fallback (non-standard materials only)
-            mats.burnt.emissiveIntensity = 0.035 + 0.55 * decay *
-              (0.55 + 0.45 * Math.sin(wreckAge * 2.4 + emberPhase));
-          }
+      } else {
+        // TWO-PLANE GUN STABILIZATION. movement.ts solves turretYaw/gunPitch
+        // in the canonical authority hull (visualPitch/visualRoll), while the
+        // rendered chassis deliberately adds amplified suspension rock, turn
+        // lean and hit/recoil flinch for weight. Applying the canonical angles
+        // verbatim after those layers made the visible bore bob up to several
+        // degrees away from the true shell line. Re-express that canonical
+        // WORLD direction in the final rendered root frame so the gun alone
+        // counter-rotates the cosmetic chassis motion; simulation angles,
+        // traverse limits, snapshots and multiplayer authority stay unchanged.
+        const extraPitch = suspP - flinchP;
+        const extraRoll = suspR + sway + flinchR;
+        if (Math.abs(extraPitch) + Math.abs(extraRoll) > 1e-6) {
+          const cosPitch = Math.cos(renderState.gunPitch);
+          _stabilizedDir.set(
+            Math.sin(renderState.turretYaw) * cosPitch,
+            Math.sin(renderState.gunPitch),
+            Math.cos(renderState.turretYaw) * cosPitch,
+          );
+          _stabilizedEuler.set(-renderState.visualPitch, renderState.yaw,
+            renderState.visualRoll, 'YXZ');
+          _stabilizedQ.setFromEuler(_stabilizedEuler);
+          _stabilizedDir.applyQuaternion(_stabilizedQ);
+          _stabilizedQ.copy(root.quaternion).invert();
+          _stabilizedDir.applyQuaternion(_stabilizedQ).normalize();
+          turretG.rotation.y = Math.atan2(_stabilizedDir.x, _stabilizedDir.z);
+          gunG.rotation.x = -Math.atan2(
+            _stabilizedDir.y,
+            Math.hypot(_stabilizedDir.x, _stabilizedDir.z),
+          );
         } else {
-          // TWO-PLANE GUN STABILIZATION. movement.ts solves turretYaw/gunPitch
-          // in the canonical authority hull (visualPitch/visualRoll), while the
-          // rendered chassis deliberately adds amplified suspension rock, turn
-          // lean and hit/recoil flinch for weight. Applying the canonical angles
-          // verbatim after those layers made the visible bore bob up to several
-          // degrees away from the true shell line. Re-express that canonical
-          // WORLD direction in the final rendered root frame so the gun alone
-          // counter-rotates the cosmetic chassis motion; simulation angles,
-          // traverse limits, snapshots and multiplayer authority stay unchanged.
-          const extraPitch = suspP - flinchP;
-          const extraRoll = suspR + sway + flinchR;
-          if (Math.abs(extraPitch) + Math.abs(extraRoll) > 1e-6) {
-            const cosPitch = Math.cos(renderState.gunPitch);
-            _stabilizedDir.set(
-              Math.sin(renderState.turretYaw) * cosPitch,
-              Math.sin(renderState.gunPitch),
-              Math.cos(renderState.turretYaw) * cosPitch,
-            );
-            _stabilizedEuler.set(-renderState.visualPitch, renderState.yaw,
-              renderState.visualRoll, 'YXZ');
-            _stabilizedQ.setFromEuler(_stabilizedEuler);
-            _stabilizedDir.applyQuaternion(_stabilizedQ);
-            _stabilizedQ.copy(root.quaternion).invert();
-            _stabilizedDir.applyQuaternion(_stabilizedQ).normalize();
-            turretG.rotation.y = Math.atan2(_stabilizedDir.x, _stabilizedDir.z);
-            gunG.rotation.x = -Math.atan2(
-              _stabilizedDir.y,
-              Math.hypot(_stabilizedDir.x, _stabilizedDir.z),
-            );
-          } else {
-            turretG.rotation.y = renderState.turretYaw;
-            gunG.rotation.x = -renderState.gunPitch;
-          }
+          turretG.rotation.y = renderState.turretYaw;
+          gunG.rotation.x = -renderState.gunPitch;
         }
-        // PERF (120 Hz): the track dressing below — per-wheel heightAt conform
-        // plus link/band/wheel instance matrices — follows elapsed-time cadence
-        // outside close combat. Wheel spin and link scroll place from ABSOLUTE
-        // track scroll, so skipped presentation frames cannot accumulate drift.
-        // Callers that omit viewDistM (studio, killcam, staged poses, probes)
-        // always retain full-rate animation.
-        gearAccumDt = Math.min(0.12, gearAccumDt + Math.max(0, dt || 0));
-      };
-      syncFromStateAssemblyStage5();
+      }
+      // PERF (120 Hz): the track dressing below — per-wheel heightAt conform
+      // plus link/band/wheel instance matrices — follows elapsed-time cadence
+      // outside close combat. Wheel spin and link scroll place from ABSOLUTE
+      // track scroll, so skipped presentation frames cannot accumulate drift.
+      // Callers that omit viewDistM (studio, killcam, staged poses, probes)
+      // always retain full-rate animation.
+      gearAccumDt = Math.min(0.12, gearAccumDt + Math.max(0, dt || 0));
       const gearInterval = viewDistM === undefined || viewDistM <= GEAR_FULL_RATE_M
         ? 0
         : (viewDistM <= GEAR_MID_RATE_M ? GEAR_MID_INTERVAL_S : GEAR_FAR_INTERVAL_S);
@@ -12484,13 +12485,10 @@ export function* createTankRuntimeSteps(
       const gearStepDt = gearAccumDt;
       // (perf-255) a far-LOD'd vehicle's gear rests: its stand-in draws (the bands hold their last pose)
       const gearVisible = root.visible !== false && detailVisible !== false && !farLodActive && !gearLodActive;
-      const syncFromStateAssemblyStage6 = (): void => {
-        if (gearVisible !== gearWasVisible) {
-          if (gearVisible) gearForceUpdate = true;
-          gearWasVisible = gearVisible;
-        }
-      };
-      syncFromStateAssemblyStage6();
+      if (gearVisible !== gearWasVisible) {
+        if (gearVisible) gearForceUpdate = true;
+        gearWasVisible = gearVisible;
+      }
       P.gear?.updateDebris?.(adv, groundSampler);
       const gearPitch = renderState.visualPitch + suspP - flinchP;
       const gearRoll = renderState.visualRoll + suspR + sway + flinchR;
@@ -12506,45 +12504,42 @@ export function* createTankRuntimeSteps(
       // Per-wheel suspension conformance before the gear placement pass.
       // Parked and hidden actors retain their last exact matrices instead of
       // re-uploading every wheel and shoe buffer at the render refresh rate.
-      const syncFromStateAssemblyStage7 = (): void => {
-        if (P.gear && gearVisible && gearNow && gearPoseDirty) {
-          gearSettling = false;
-          if (groundSampler && !destroyed) {
+      if (P.gear && gearVisible && gearNow && gearPoseDirty) {
+        gearSettling = false;
+        if (groundSampler && !destroyed) {
           // gameplay_feel r5: conform at the EXACT rendered attitude (see the
           // conform() jsdoc) — root.rotation was just set from these terms.
-            gearSettling = !!P.gear.conform(
-              flinchLift > 0 ? liftedPose(renderState) : renderState, groundSampler, gearPitch, gearRoll, gearStepDt,
-              root.scale.x,
-            );
-          }
-          P.gear.update(renderState.trackScroll.l, renderState.trackScroll.r, gearStepDt);
-          gearLastL = renderState.trackScroll.l;
-          gearLastR = renderState.trackScroll.r;
-          gearSurfaceLastL = renderState.trackScroll.l;
-          gearSurfaceLastR = renderState.trackScroll.r;
-          gearLastX = renderState.pos.x;
-          gearLastY = renderState.pos.y;
-          gearLastZ = renderState.pos.z;
-          gearLastYaw = renderState.yaw;
-          gearLastPitch = gearPitch;
-          gearLastRoll = gearRoll;
-          gearForceUpdate = false;
-        } else if (P.gear && gearVisible && P.gear.updateSurface
-            && (!Number.isFinite(gearSurfaceLastL) || !Number.isFinite(gearSurfaceLastR)
-              || Math.abs(renderState.trackScroll.l - gearSurfaceLastL) > 1e-6
-              || Math.abs(renderState.trackScroll.r - gearSurfaceLastR) > 1e-6)) {
-          // Keep the cheap visible phase continuous between 30/15 Hz distant
-          // conformance passes. This updates track UVs and end-wheel spin only;
-          // terrain sampling, band deformation, and road-wheel matrices remain
-          // cadence-limited. Parked tanks now retain the identical phase
-          // without rewriting every BatchedMesh matrix texture each frame.
-          P.gear.updateSurface(renderState.trackScroll.l, renderState.trackScroll.r);
-          gearSurfaceLastL = renderState.trackScroll.l;
-          gearSurfaceLastR = renderState.trackScroll.r;
+          gearSettling = !!P.gear.conform(
+            flinchLift > 0 ? liftedPose(renderState) : renderState, groundSampler, gearPitch, gearRoll, gearStepDt,
+            root.scale.x,
+          );
         }
-        if (gearNow) gearAccumDt = 0;
-      };
-      syncFromStateAssemblyStage7();
+        P.gear.update(renderState.trackScroll.l, renderState.trackScroll.r, gearStepDt);
+        gearLastL = renderState.trackScroll.l;
+        gearLastR = renderState.trackScroll.r;
+        gearSurfaceLastL = renderState.trackScroll.l;
+        gearSurfaceLastR = renderState.trackScroll.r;
+        gearLastX = renderState.pos.x;
+        gearLastY = renderState.pos.y;
+        gearLastZ = renderState.pos.z;
+        gearLastYaw = renderState.yaw;
+        gearLastPitch = gearPitch;
+        gearLastRoll = gearRoll;
+        gearForceUpdate = false;
+      } else if (P.gear && gearVisible && P.gear.updateSurface
+          && (!Number.isFinite(gearSurfaceLastL) || !Number.isFinite(gearSurfaceLastR)
+            || Math.abs(renderState.trackScroll.l - gearSurfaceLastL) > 1e-6
+            || Math.abs(renderState.trackScroll.r - gearSurfaceLastR) > 1e-6)) {
+        // Keep the cheap visible phase continuous between 30/15 Hz distant
+        // conformance passes. This updates track UVs and end-wheel spin only;
+        // terrain sampling, band deformation, and road-wheel matrices remain
+        // cadence-limited. Parked tanks now retain the identical phase
+        // without rewriting every BatchedMesh matrix texture each frame.
+        P.gear.updateSurface(renderState.trackScroll.l, renderState.trackScroll.r);
+        gearSurfaceLastL = renderState.trackScroll.l;
+        gearSurfaceLastR = renderState.trackScroll.r;
+      }
+      if (gearNow) gearAccumDt = 0;
       // §5.362: per-shot stroke profile — cannon recuperate cycle vs the
       // short autocannon-belt shudder (selected by recoilKick's impulseScale
       // contract; see the RAPID_* constants note).
@@ -12552,69 +12547,60 @@ export function* createTankRuntimeSteps(
       const rBack = recoilRapid ? RAPID_BACK * rapidFit : REC_BACK;
       const rHold = recoilRapid ? RAPID_HOLD * rapidFit : REC_HOLD;
       const rReturn = recoilRapid ? RAPID_RETURN * rapidFit : REC_RETURN;
-      const syncFromStateAssemblyStage8 = (): void => {
-        if (recoilT < rBack + rHold + rReturn) {
-          const syncFromStateAssemblyCourse1 = (): void => {
-            recoilT += adv; // r5: recuperator rides the fx clock (see lastFxS)
-            const t = recoilT;
-            let k;
-            if (t < rBack) {
-              // r7 (critic: recoil timeline lags the flash — muzzle travel ~0 at
-              // 17 ms so the peak-flash frame shows the gun in battery): the
-              // sine ease-IN put only 29% of travel inside 20 ms. pow 0.42
-              // front-loads the stroke (>=50% of REC_AMP by 20 ms — real guns
-              // are near full recoil when the flash peaks) while the hold +
-              // stretched hydraulic return keep the 30 fps readability.
-              k = Math.pow(t / rBack, 0.42);
-            } else if (t < rBack + rHold) {
-              k = 1;                                             // r2: out-of-battery hold
-            } else {
-              const u = Math.min((t - rBack - rHold) / rReturn, 1);
-              k = Math.pow(1 - u, 1.7);                          // hydraulic return
-            }
-            // §5.362: the rapid throw is the FINAL 2-4 cm amplitude (the 0.18
-            // belt impulseScale keeps damping the hull/camera response only);
-            // the cannon throw keeps legacy impulseScale semantics. Tubeless
-            // mounts (casemate hull-printed cannons) never slide — their budget
-            // rides the boosted hull rock (see the recoilPending block).
-            const amp = recoilRapid ? RAPID_AMP : REC_AMP * recoilScale;
-            const independentTube = barrelGs.length > 1 && recoilBarrelIndex >= 0;
-            recoilG.position.z = recoilHasTube && !independentTube ? -amp * k : 0;
-            if (independentTube) {
-              for (let index = 0; index < barrelGs.length; index++) {
-                barrelGs[index].position.z = index === recoilBarrelIndex ? -amp * k : 0;
-              }
-            }
-            if (!destroyed) {
-              // Cradle rock: autocannons get a presentation minimum independent
-              // of their stabilized hull impulse, so the gun motion remains
-              // visible while the vehicle and reticle stay controllable.
-              if (recoilHasTube) {
-                const cradlePitch = recoilRapid ? 0.012 : 0.014 * recoilScale;
-                gunG.rotation.x -= cradlePitch * k;
-              }
-              // §5.362 twin-plant asymmetric kick (spec.gun.muzzles): the
-              // station yaws toward the firing barrel and the cradle dips a
-              // touch onto that side, decaying with the same stroke curve.
-              if (recoilYawAmp !== 0) {
-                turretG.rotation.y += recoilYawAmp * k;
-                recoilG.rotation.z = recoilRollAmp * k;
-              }
-            }
-          };
-          syncFromStateAssemblyCourse1();
-        } else if (recoilG.position.z !== 0 || recoilG.rotation.z !== 0
-          || (barrelGs.length > 0
-            && (barrelGs[0].position.z !== 0 || barrelGs[1].position.z !== 0))) {
-          const syncFromStateAssemblyCourse2 = (): void => {
-            recoilG.position.z = 0;
-            recoilG.rotation.z = 0;
-            for (let index = 0; index < barrelGs.length; index++) barrelGs[index].position.z = 0;
-          };
-          syncFromStateAssemblyCourse2();
+      if (recoilT < rBack + rHold + rReturn) {
+        recoilT += adv; // r5: recuperator rides the fx clock (see lastFxS)
+        const t = recoilT;
+        let k;
+        if (t < rBack) {
+          // r7 (critic: recoil timeline lags the flash — muzzle travel ~0 at
+          // 17 ms so the peak-flash frame shows the gun in battery): the
+          // sine ease-IN put only 29% of travel inside 20 ms. pow 0.42
+          // front-loads the stroke (>=50% of REC_AMP by 20 ms — real guns
+          // are near full recoil when the flash peaks) while the hold +
+          // stretched hydraulic return keep the 30 fps readability.
+          k = Math.pow(t / rBack, 0.42);
+        } else if (t < rBack + rHold) {
+          k = 1;                                             // r2: out-of-battery hold
+        } else {
+          const u = Math.min((t - rBack - rHold) / rReturn, 1);
+          k = Math.pow(1 - u, 1.7);                          // hydraulic return
         }
-      };
-      syncFromStateAssemblyStage8();
+        // §5.362: the rapid throw is the FINAL 2-4 cm amplitude (the 0.18
+        // belt impulseScale keeps damping the hull/camera response only);
+        // the cannon throw keeps legacy impulseScale semantics. Tubeless
+        // mounts (casemate hull-printed cannons) never slide — their budget
+        // rides the boosted hull rock (see the recoilPending block).
+        const amp = recoilRapid ? RAPID_AMP : REC_AMP * recoilScale;
+        const independentTube = barrelGs.length > 1 && recoilBarrelIndex >= 0;
+        recoilG.position.z = recoilHasTube && !independentTube ? -amp * k : 0;
+        if (independentTube) {
+          for (let index = 0; index < barrelGs.length; index++) {
+            barrelGs[index].position.z = index === recoilBarrelIndex ? -amp * k : 0;
+          }
+        }
+        if (!destroyed) {
+          // Cradle rock: autocannons get a presentation minimum independent
+          // of their stabilized hull impulse, so the gun motion remains
+          // visible while the vehicle and reticle stay controllable.
+          if (recoilHasTube) {
+            const cradlePitch = recoilRapid ? 0.012 : 0.014 * recoilScale;
+            gunG.rotation.x -= cradlePitch * k;
+          }
+          // §5.362 twin-plant asymmetric kick (spec.gun.muzzles): the
+          // station yaws toward the firing barrel and the cradle dips a
+          // touch onto that side, decaying with the same stroke curve.
+          if (recoilYawAmp !== 0) {
+            turretG.rotation.y += recoilYawAmp * k;
+            recoilG.rotation.z = recoilRollAmp * k;
+          }
+        }
+      } else if (recoilG.position.z !== 0 || recoilG.rotation.z !== 0
+        || (barrelGs.length > 0
+          && (barrelGs[0].position.z !== 0 || barrelGs[1].position.z !== 0))) {
+        recoilG.position.z = 0;
+        recoilG.rotation.z = 0;
+        for (let index = 0; index < barrelGs.length; index++) barrelGs[index].position.z = 0;
+      }
       // 269: the rotary cluster spins up while the shots come and coasts down after them (gunRotorSpin.ts)
       if (gunRotorSpin) gunRotorSpin.advance(adv);
       // The stabilized sight direction may exceed a fixed casemate's bearing
@@ -13100,7 +13086,7 @@ export function* createTankRuntimeSteps(
       nearHull.stop();
     },
 
-    setVisible(v) { root.visible = v; },
+    setVisible(v) { if (root.visible === v && root.matrixWorldAutoUpdate === v) return; root.visible = v; root.matrixWorldAutoUpdate = v; if (v) root.updateMatrixWorld(true); },
 
     dispose() {
       equipmentDamage.dispose();
@@ -13449,7 +13435,7 @@ export function* createTankRuntimeSteps(
     // Retain each authored hull/turret/gun proxy and its articulation owner.
     // Only battle builds combine their submissions; no silhouette, cascade
     // cadence or Studio/Gallery selection geometry changes here.
-    if (batchStatic) installArticulatedShadowBatch(root, proceduralShadowSources);
+    if (batchStatic && !staticPreview) installArticulatedShadowBatch(root, proceduralShadowSources);
     if (batchStatic) detachEmptyLodSentinels(root);
     // (264) a suit's shade on the armour under it, on every build that wears one (suitOcclusion.ts): after the shadow
     // batch took its sources and every merge, before byte-identical sharing compares the draws that carry it

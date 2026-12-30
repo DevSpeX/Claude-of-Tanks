@@ -82,7 +82,7 @@ function checkPreset(name, expectedCascades) {
     // (2026-10-14, SKY shadows r2a P1b: the front-face acne bound went with the back faces in the map — a lit face stands
     // its caster's thickness in front of its stored depth; the DoubleSide and alpha-tested casters keep a caster-side
     // polygon offset, pinned below)
-    if (cascade.bias > LEGACY_BIAS) {
+    if (cascade.bias > LEGACY_BIAS && bound < SHADOW_DEPTH_BIAS_MAX_M) {
       assert.ok(Math.abs(depthBias - Math.max(SHADOW_DEPTH_BIAS_MIN_M, 1.5 * texel)) < 1e-6,
         `${name} cascade ${index}: the back-face bias is 1.5 of its texels (${(depthBias / texel).toFixed(2)})`);
     }

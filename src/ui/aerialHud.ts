@@ -8,7 +8,7 @@ import { uiIconSVG, type UiIconId } from './uiIcons.ts';
 import { vehicleAction } from '../game/vehicleActions.ts';
 import { markDatum } from './dom.ts';
 import { t, getLocale } from './i18n.ts';
-import { setAttr, setData, setDisabled, setHidden, setStyle, setText } from './domWrite.ts';
+import { setAttr, setClass, setData, setDisabled, setHidden, setStyle, setText } from './domWrite.ts';
 import { getAerialVision, nextAerialVision, setAerialVision, getScopeVision, cycleScopeVision, setScopeVision, type AerialVision } from '../engine/aerialVision.ts';
 import { segmented, setRoving, wireRoving } from './components/components.ts';
 import type { IconId } from './icons/icon.ts';
@@ -139,7 +139,7 @@ export function createAerialHud(parent:HTMLElement,bus:EventBus,ground:AerialGro
   function updateWeapons(player:HudTank|null|undefined,now:number):void {
     for(let slot=0;slot<cards.length;slot++){
       const card=cards[slot]!,wait=reload(player?.combat,slot,now),selected=player?.combat?.shellSlot===slot;
-      setAttr(card.button,'aria-pressed',String(selected));card.button.classList.toggle('reloading',wait>0);
+      setAttr(card.button,'aria-pressed',String(selected));setClass(card.button,'reloading',wait>0);
       const ammo=player?.combat?.ammo?.[slot];
       setText(card.status,wait>0?`${wait.toFixed(1)}s`:t('flight.ready',{ammo:GUNSHIP_UNLIMITED||ammo===Infinity?'∞':String(ammo??0)}));
       setAttr(card.button,'aria-label',`${t(`flight.weapon.${slot}`)} · ${card.status.textContent}`);
@@ -147,7 +147,7 @@ export function createAerialHud(parent:HTMLElement,bus:EventBus,ground:AerialGro
       // (the ring steps in hundredths: an unchanged step writes nothing)
       setStyle(card.button,'--weapon-ready',(1-Math.min(1,wait/Math.max(.01,total))).toFixed(2));
       if(selected){
-        setData(root,'weapon',String(slot));root.classList.toggle('weapon-reloading',wait>0);
+        setData(root,'weapon',String(slot));setClass(root,'weapon-reloading',wait>0);
         // (its reload is the selected weapon card's, never the lens's as well: UI-LOCKDOWN B10)
         setText(solutionLabel,t(`flight.weapon.${slot}`));
       }
@@ -225,7 +225,7 @@ export function createAerialHud(parent:HTMLElement,bus:EventBus,ground:AerialGro
       setText(timer.value,`${Math.ceil(view.batteryS)}\u202fs`);setText(link.value,`${Math.round(range)}\u202fm`);setText(speedometer.value,`${Math.round(speed*3.6)}\u202fkm/h`);
       setText(zoom.value,`×${(55/fov).toFixed(1)}`);setText(distance.value,`${Math.round(dist)}\u202fm`);
       setHidden(battery,!drone);const charge=Math.round(view.batteryS*4)/4;if(charge!==batteryCharge){battery.value=charge;batteryCharge=charge;} // (in quarter seconds, against the last value written: a meter reads back clamped to its max)
-      root.classList.toggle('low-battery',drone&&view.batteryS<10);
+      setClass(root,'low-battery',drone&&view.batteryS<10);
       setHidden(weapons,drone);setHidden(back,!drone);
       // Owner 2026-10-14: the authority accepts a recall only once the pilot is in the drone's feed; until then the return
       // control stands disabled and says why.

@@ -842,3 +842,22 @@ the battle.
 
 If it is taken, it is its own lane: the solo battle as a local host in the existing multiplayer path, with parity
 receipts per mode. Recommended after the GPU first-use work below, which is what the census's worst hitches are.
+
+## Windows recheck: Garage and active battle (2026-12-30)
+
+Chrome 151, RTX 3060 Ti, 12 reported cores. A pinned Verdant 7 v 7 production probe used 0.986 CPU-core
+equivalent over 8.0 seconds (50.7 presented frames/s, 19.5 ms of task time per render; median 5.45 million
+triangles). The CPU profile is spread across Three.js draw/buffer work, matrix updates and garbage collection;
+it does not identify one runaway game callback. The battle path was not changed by the Garage fix below.
+
+A cold M1A2 Abrams Tusk Garage switch still took 6.67 seconds to reveal, versus 11.7 ms on the warm cache.
+The cold run spent 4.29 seconds waiting for program links across 303 frames; this is not one 4.29-second
+blocking task. The static preview had also been installing the battle-only articulated shadow batch despite
+the factory comment saying otherwise. It now leaves the preview's shadow proxies as casters and skips that
+batch. The measured `tail.shadowBatchMs` interval fell from 187 to 148.4 ms, but it also includes suit
+occlusion, and the total cold reveal did not materially change. This is a local Garage correction, not a fix
+for the active-match CPU saturation.
+
+The Windows `tickCost` perf receipt also reported a 16 ms CPU p95 against its 6 ms budget on every map.
+A control measuring roughly 0.5 ms of thread CPU returned 0 ms in 23 of 24 samples and 16 ms in one,
+so `process.threadCpuUsage()` is quantized too coarsely here for that per-tick p95 to be trusted.

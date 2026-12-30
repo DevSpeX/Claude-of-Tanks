@@ -160,13 +160,14 @@ for (const id of ['m1a2_abrams_sepv3', 't90m']) {
       if (/^gear(RoadWheel|ReturnRoller|EndWheel)/.test(o.name) || o.isInstancedMesh || o.isBatchedMesh) wheelsParked++; else otherParked++;
     });
     assert.ok(wheelsParked >= info.gearParked && otherParked === 0, `${id}: the wheel layers parked (${wheelsParked}), nothing else (${otherParked})`);
-    // inside the band (85 m) beside a twin that came from near (its gear stage off): the same draws but for the wheel
-    // layers and their stand-in
+    // inside the band beside a twin that came from near (its gear stage off): the same draws but for the wheel
+    // layers and their stand-in (both enter from < 66 m so mobile-detail hysteresis matches)
+    const gearBandMid = Math.round((GEAR_LOD_RETURN_M + GEAR_LOD_ENTER_M) / 2);
     const twin = build(id, 'dual');
-    await settle(twin, state, 10); await settle(twin, state, 85);
-    await settle(dual, state, 85);
+    await settle(dual, state, 10, 1); await settle(dual, state, GEAR_LOD_ENTER_M + 1, 1); await settle(dual, state, gearBandMid, 1);
+    await settle(twin, state, 10); await settle(twin, state, gearBandMid);
     const wheelLayer = (d) => /^gear(RoadWheel|ReturnRoller|EndWheel)/.test(d);
-    const gearDraws = drawn(dual, 85).draws, twinDraws = drawn(twin, 85).draws;
+    const gearDraws = drawn(dual, gearBandMid).draws, twinDraws = drawn(twin, gearBandMid).draws;
     assert.ok(gear.visible && !twin.root.getObjectByName('farLodRunningGear')?.visible, `${id}: in the band, the stage from far holds and the twin's from near does not`);
     assert.ok(gearDraws.every((d) => !wheelLayer(d)) && twinDraws.some(wheelLayer), `${id}: no wheel layer draws in the gear stage`);
     assert.deepEqual(gearDraws.filter((d) => !d.startsWith('farLodRunningGear|')), twinDraws.filter((d) => !wheelLayer(d)),
@@ -250,17 +251,20 @@ for (const id of ['m1a2_abrams_sepv3', 't90m']) {
     }
     return switches;
   };
-  // out from 150 m to 200 m at 8 m/s and back: one switch each way
-  assert.equal(drive(false, 12.5, (t) => (t < 6.25 ? 150 + 8 * t : 200 - 8 * (t - 6.25))), 2, 'out and back: one switch each way');
-  // weaving across the enter distance (171-189 m, 168.5-191.5 with the jitter) from near: on once, then held
-  assert.equal(drive(false, 30, (t) => 180 + 9 * Math.sin(t * 1.3)), 1, 'weaving across the enter distance: on once, held');
-  // weaving across the return distance (156-174 m, 153.5-176.5 with the jitter) from far: off once, then held
-  assert.equal(drive(true, 30, (t) => 165 + 9 * Math.sin(t * 1.3)), 1, 'weaving across the return distance: off once, held');
-  // standing inside the band (170.5-174.5 m, 168-177 with the jitter), from either side: never a switch
-  assert.equal(drive(false, 30, (t) => 172.5 + 2 * Math.sin(t * 0.7)), 0, 'inside the band from near: no switch');
-  assert.equal(drive(true, 30, (t) => 172.5 + 2 * Math.sin(t * 0.7)), 0, 'inside the band from far: no switch');
-  // (local-fps-265) the gear stage's boundary under the same jitter: out from 60 m to 110 m and back, once each way;
-  // standing inside its band (83.5-87.5 m, 81-90 with the jitter), never a switch
+  const farMid = (FAR_LOD_ENTER_M + FAR_LOD_RETURN_M) / 2;
+  const farNearStart = FAR_LOD_RETURN_M - 15, farEnd = FAR_LOD_ENTER_M + 20;
+  // out from farNearStart to farEnd and back: one switch each way
+  assert.equal(drive(false, 12.5, (t) => (t < 6.25 ? farNearStart + ((farEnd - farNearStart) / 6.25) * t : farEnd - ((farEnd - farNearStart) / 6.25) * (t - 6.25))), 2, 'out and back: one switch each way');
+  // weaving across the enter distance from near: on once, then held
+  assert.equal(drive(false, 30, (t) => FAR_LOD_ENTER_M + 9 * Math.sin(t * 1.3)), 1, 'weaving across the enter distance: on once, held');
+  // weaving across the return distance from far: off once, then held
+  assert.equal(drive(true, 30, (t) => FAR_LOD_RETURN_M + 9 * Math.sin(t * 1.3)), 1, 'weaving across the return distance: off once, held');
+  // standing inside the band (with the ±2.5 m jitter), from either side: never a switch
+  const farAmp = Math.max(0, (FAR_LOD_ENTER_M - FAR_LOD_RETURN_M) / 2 - 3);
+  assert.equal(drive(false, 30, (t) => farMid + farAmp * Math.sin(t * 0.7)), 0, 'inside the band from near: no switch');
+  assert.equal(drive(true, 30, (t) => farMid + farAmp * Math.sin(t * 0.7)), 0, 'inside the band from far: no switch');
+  // (local-fps-265) the gear stage's boundary under the same jitter: out and back once each way;
+  // standing inside its band (with the ±2.5 m jitter), never a switch
   const stand = visual.root.getObjectByName('farLodRunningGear');
   const driveGear = (startFar, seconds, path) => {
     visual.syncFromState(state, 1 / 60, startFar ? 120 : 10);
@@ -272,9 +276,12 @@ for (const id of ['m1a2_abrams_sepv3', 't90m']) {
     }
     return switches;
   };
-  assert.equal(driveGear(false, 12.5, (t) => (t < 6.25 ? 60 + 8 * t : 110 - 8 * (t - 6.25))), 2, 'the gear stage, out and back: once each way');
-  assert.equal(driveGear(false, 30, (t) => 85.5 + 2 * Math.sin(t * 0.7)), 0, 'inside the gear band from near: no switch');
-  assert.equal(driveGear(true, 30, (t) => 85.5 + 2 * Math.sin(t * 0.7)), 0, 'inside the gear band from far: no switch');
+  const gearMid = (GEAR_LOD_ENTER_M + GEAR_LOD_RETURN_M) / 2;
+  const gearNearStart = GEAR_LOD_RETURN_M - 20, gearEnd = GEAR_LOD_ENTER_M + 20;
+  const gearAmp = Math.max(0, (GEAR_LOD_ENTER_M - GEAR_LOD_RETURN_M) / 2 - 2.6);
+  assert.equal(driveGear(false, 12.5, (t) => (t < 6.25 ? gearNearStart + ((gearEnd - gearNearStart) / 6.25) * t : gearEnd - ((gearEnd - gearNearStart) / 6.25) * (t - 6.25))), 2, 'the gear stage, out and back: once each way');
+  assert.equal(driveGear(false, 30, (t) => gearMid + gearAmp * Math.sin(t * 0.7)), 0, 'inside the gear band from near: no switch');
+  assert.equal(driveGear(true, 30, (t) => gearMid + gearAmp * Math.sin(t * 0.7)), 0, 'inside the gear band from far: no switch');
   visual.dispose();
 }
 // ---- a copied visual builds its own far LOD from its own objects

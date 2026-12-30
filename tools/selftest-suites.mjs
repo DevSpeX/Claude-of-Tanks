@@ -1122,6 +1122,7 @@ export const SELFTEST_SUITES = Object.freeze({
     'tools/hot-path-alloc.selftest.mjs',
     'tools/frontend-budget.selftest.mjs',
     'tools/viteSharedWorkers.selftest.mjs',
+    'desktop/staticServer.selftest.mjs',
     'tools/viteGlslMinify.selftest.mjs',
     // roster-errors-279: a dependency re-bundle mid-session (a second three) is reported; each checkout's own optimizer cache
     'tools/viteOptimizerReload.selftest.mjs',
@@ -1409,6 +1410,7 @@ export const SELFTEST_SUITES = Object.freeze({
     // 2026-11-02 audit R4: the governor's tier-down warmup is each workload's, measured from its reset
     'src/engine/governorWarmup.selftest.mjs',
     'src/engine/postViewportScale.selftest.mjs',
+    'src/engine/dynamicViewportScale.selftest.mjs',
     'src/engine/postFrameAccounting.selftest.mjs',
     'src/engine/sceneSourcePass.selftest.mjs',
     'src/engine/lateFxColorHandoff.selftest.mjs',
@@ -3716,6 +3718,7 @@ export const SELFTEST_SUITES = Object.freeze({
     // 2026-10-14 (owner): a jump mode puts the jump farthest left in the vehicle-controls row, for every loadout
     'src/ui/vehicleControlOrder.selftest.mjs',
     'src/ui/battleHudLayout.selftest.mjs',
+    'src/ui/battleHudLayoutBatch.selftest.mjs',
     // (local-fps-266) the HUD layout's queries skip the Garage, the icon sprite and the play screen, the document's order kept
     'src/ui/hudQueryScope.selftest.mjs',
     // 2026-10-16 (desk notices): the mouse centre notices clear the reticle, the instruments and the lanes on every census size.

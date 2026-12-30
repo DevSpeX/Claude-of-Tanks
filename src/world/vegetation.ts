@@ -666,7 +666,7 @@ const CARPET_CAP = 14000;              // hard upload/raster ceiling per variant
 // flatter crowns; the near tier (trunks, cards, whorls, crown shadow proxies) is the whole triangle budget — verdant
 // 6.95 → 6.06 M at chase (under the 7 M gate), fjord 9.39 → 8.03 M, each 100 m of radius ~0.8–1.2 M. The mobile
 // tier already stood at 200 / 225. `?treeNear=<m>` below is the same-build A/B.
-const TREE_NEAR_IN = 200, TREE_NEAR_OUT = 230; // hysteresis band (full-detail radius)
+const TREE_NEAR_IN = 175, TREE_NEAR_OUT = 205; // hysteresis band (full-detail radius)
 // 2026-10-13 (Ultra Low on a desktop; quality.ts lightWorld): the near-tree band ends at 130 / 155 m (the crowns past it
 // are the same tree's impostor, a little flatter), the tufts thin to half and hand off to the terrain meadow by 180 m,
 // the carpet to 60 %. Picture only: the trees, bushes and their cover are the same set on every preset.
@@ -679,12 +679,10 @@ const RIM_UNDERSTOREY_SCALE = 1.4;
 const RIM_UNDERSTOREY_BOUND_M = 506;
 // Round 78 (the performance lane): the shrubs cast into the cascades whose texels can carry them and no further —
 // the bushes (1.5–2.5 m) into the three near cascades (to ~300 m on the desktop presets, where a bush is six pixels
-// tall), the understorey (young growth under 1.6 m, pure dressing) into the two nearest (to ~180 m). Every other
-// cascade pass skips them entirely (renderLayers.setShadowCasterCascades); the field trees are unchanged.
+// tall); the understorey (young growth under 1.6 m, pure dressing beneath shaded canopy/edges) casts no shadow.
 /** p2 trees lane: the gust's share of a crown's albedo (the leaves a gust turns over catch more sky). */
 const TREE_WIND_LEAF_FLASH = 0.11;
 const BUSH_SHADOW_CASCADES = 0b0111;
-const UNDERSTOREY_SHADOW_CASCADES = 0b0011;
 
 function clamp(x: number, a: number, b: number): number { return x < a ? a : x > b ? b : x; }
 function smoothstepJs(a: number, b: number, x: number): number {
@@ -8714,8 +8712,7 @@ function* vegetationBuildSteps(
         m.setColorAt(i, understoreyTints[i]);
         bushFadeReg.push({ attr: fadeAttr, slot: i, x: e[12], z: e[14], fade: 0 });
       }
-      m.castShadow = true;
-      setShadowCasterCascades(m, UNDERSTOREY_SHADOW_CASCADES); // round 78: the two nearest cascades only
+      m.castShadow = false;
       m.receiveShadow = canopyShadowReceive;
       m.matrixAutoUpdate = false;
       m.customDepthMaterial = shrubMats?.[1] ?? shrubDepthCache ?? foliageDepthMats[bushSpecies];

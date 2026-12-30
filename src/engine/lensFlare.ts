@@ -181,7 +181,7 @@ export class LensFlarePass extends Pass {
   readonly output: THREE.WebGLRenderTarget;
   private visPrev: THREE.WebGLRenderTarget;
   private visCur: THREE.WebGLRenderTarget;
-  private readonly visMaterial: THREE.ShaderMaterial;
+  readonly visMaterial: THREE.ShaderMaterial;
   private readonly flareMaterial: THREE.ShaderMaterial;
   private readonly quad: FullScreenQuad;
   private readonly camera: THREE.PerspectiveCamera;

@@ -34,8 +34,12 @@ export function createNearHull(port: NearHullPort): NearHull {
   const show = (on: boolean): void => {
     active = on;
     if (!draw) return;
-    draw.mesh.visible = on && nearHullDrawEnabled();
-    draw.parkLive(draw.mesh.visible);
+    const next = on && nearHullDrawEnabled();
+    const was = draw.mesh.visible;
+    draw.mesh.visible = next;
+    draw.mesh.matrixWorldAutoUpdate = next;
+    if (next && !was) draw.mesh.updateMatrixWorld(true);
+    draw.parkLive(next);
   };
   const build = (): void => {
     const startedAt = performance.now();

@@ -876,6 +876,18 @@ export function createLighting(
   };
   csm.fade = true;
   csm.updateFrustums(); // required after changing fade
+  // At 700 m shadow range on wide viewports under low sun, cascade 3's light-space depth span (+ lightMargin)
+  // exceeds three's default lightFar (2000 m), clipping far depth and collapsing poseHold's Z headroom to zero.
+  function applyOuterCascadeFar(maxFar: number): void {
+    if (csm.lights.length < 4) return;
+    const outerCam = csm.lights[csm.lights.length - 1].shadow.camera;
+    const targetFar = maxFar >= 600 ? 2800 : 2000;
+    if (outerCam.far !== targetFar) {
+      outerCam.far = targetFar;
+      outerCam.updateProjectionMatrix();
+    }
+  }
+  applyOuterCascadeFar(preset.shadowMaxFar);
   loadCasterProxies(csm.lights);
   for (let i = 0; i < csm.lights.length; i++) registerShadowCascadeCamera(csm.lights[i].shadow.camera, i);
   // Round 28 (2026-09-20, owner: "shadows look weird on tanks"): the nearest hulls cast their real armour
@@ -1105,6 +1117,7 @@ export function createLighting(
     csm.mode = cascadeSplitsM ? 'custom' : 'practical';
     csm.maxFar = p.shadowMaxFar;
     csm.updateFrustums();
+    applyOuterCascadeFar(p.shadowMaxFar);
     shadowFitCache.invalidate();
     tentTable = p.shadowTent ?? SHADOW_TENT_DEFAULT;
     tentDeckTable = p.shadowTentDeck ?? tentTable;

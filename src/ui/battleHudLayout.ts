@@ -14,6 +14,7 @@ import { VIEW_CONTROL_PARTS, VIEW_CONTROL_SELECTOR } from './hudViewControls.ts'
 import { planStrikeSeats, type SeatBox, type StrikeSeats } from './strikeSeats.ts';
 import { planThumbZones, seatSight, sightStrip, type SeatSight, type ThumbZones } from './touchThumbZones.ts';
 import { setStyle } from './domWrite.ts';
+import { createHudWriteBatch, createTransientLayoutCache, CROSS_PASS_STEADY, finishBatchedRelayout, setRowsGuarded, type HudWriteBatch } from './battleHudLayoutBatch.ts';
 
 /** A resize whose sizes arrive closer than this is still in progress. */
 const RESIZE_SETTLE_MS = 150;
@@ -474,7 +475,12 @@ export function installBattleHudLayout(root: HTMLElement): void {
   let tilesOverSlots = false;
   /** A queued medal card whose place clears the battle sight only: the scope flag decides whether it shows. */
   let medalScopeSensitive = false;
-  const transientParts = ['cot-kill-lane', 'cot-si-toasthost', 'cot-room-chat', 'cot-si-log', 'cot-si-cardhost', 'cot-medal-toasts', 'cot-sixth', 'cot-alert'];
+  const batch = createHudWriteBatch();
+  const cache = createTransientLayoutCache();
+  let useTransientCache = false;
+  let batching = false;
+  const transientParts = ['cot-kill-lane', 'cot-si-toasthost', 'cot-room-chat', 'cot-si-log', 'cot-si-cardhost', 'cot-medal-toasts', 'cot-sixth', 'cot-alert', 'cot-vehicle-status'];
+  const isTransientPart = (target: Element) => transientParts.some((part) => target.classList?.contains(part));
   // (notices-276) the alert is transient, except that a new height is a plan input, however it came (a resize, or its
   // words and class changing): the touch plan seats it and the condition lane by the height it shows. Planned before it
   // wrapped, it stood compact over the right lane at 390x844 (three lines, 63 px) and the condition 17 px into it, a fixed
@@ -486,7 +492,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
       if (height > 0 && Math.abs((alertHeights.get(target) ?? 0) - height) > 1) { alertHeights.set(target, height); planInputs = true; }
       return;
     }
-    if (!transientParts.some((part) => target.classList?.contains(part))) planInputs = true;
+    if (!isTransientPart(target)) planInputs = true;
   };
   const movesPlanInputs = new Set(['fps-top', 'network-top', 'network-corner-right', 'roster-left-height', 'roster-right-height',
     'systems-top', 'systems-width', 'systems-left', 'objective-top', 'objective-bottom', 'objective-width', 'objective-left',
@@ -521,7 +527,10 @@ export function installBattleHudLayout(root: HTMLElement): void {
   const changes = new MutationObserver(records => {
     let changed = false;
     for (const record of records) {
-      if (record.type === 'childList') { changed = true; scanParts = true; planInput(record.target as Element); continue; }
+      if (record.type === 'childList') {
+        const target = record.target as Element;
+        changed = true; if (!isTransientPart(target)) scanParts = true; planInput(target); continue;
+      }
       const name = record.attributeName;
       if (name === null) continue;
       const target = record.target as Element;
@@ -568,21 +577,26 @@ export function installBattleHudLayout(root: HTMLElement): void {
     const rows = Math.max(1, Math.floor((body - ROSTER_MORE_H) / least));
     return [ROSTER_HEAD_H + rows * least + ROSTER_MORE_H, Math.max(0, count - rows)];
   };
-  const markRosterMore = (selector: string, hidden: number): void => {
+  const markRosterMore = (selector: string, hidden: number, targetBatch?: HudWriteBatch): void => {
     const ear = root.querySelector<HTMLElement>(selector);
     const more = hidden > 0 ? `+${hidden}` : '';
     if (!ear || (ear.dataset.more ?? '') === more) return;
+    if (targetBatch) { targetBatch.elData(ear, 'more', more); return; }
     if (more) ear.dataset.more = more;
     else delete ear.dataset.more;
   };
   const read = (selector: string) => {
+    const crossSteady = !touchActive && CROSS_PASS_STEADY.has(selector);
+    if (useTransientCache && crossSteady) { const seen = cache.reads.get(selector); if (seen !== undefined) return seen; }
     const keep = reuseReads && steadyReads.has(selector);
     if (keep) { const seen = readsThisPass.get(selector); if (seen !== undefined) return seen; }
     const node = hudQuery<HTMLElement>(selector);
     const box = !node || !node.getClientRects().length || getComputedStyle(node).visibility === 'hidden' ? null : node.getBoundingClientRect();
     if (keep) readsThisPass.set(selector, box);
+    if (crossSteady) cache.reads.set(selector, box);
     return box;
   };
+  let touchActive = false;
   const observe = (selector: string, content = false) => {
     for (const node of hudQueryAll(selector)) {
       if (observed.has(node)) continue;
@@ -645,9 +659,11 @@ export function installBattleHudLayout(root: HTMLElement): void {
   function seatObjective(touch: boolean, width: number, height: number, map: DOMRect | null, score: DOMRect | null,
     pips: DOMRect | null): string {
     const node = hudQuery<HTMLElement>('.cot-mode-status.show');
+    const copy = (typeof node?.querySelector === 'function' ? node.querySelector('.mv')?.textContent : '') ?? '';
+    const objKey = `${width}x${height}|${touch ? 1 : 0}|${node?.dataset.mode ?? ''}|${node?.classList?.contains('quiet') ? 1 : 0}|${copy}|${score?.left ?? -1},${score?.width ?? -1},${score?.bottom ?? -1}|${pips?.bottom ?? -1}|${map?.left ?? -1},${map?.bottom ?? -1},${map?.width ?? -1}|${document.fonts?.status ?? ''}|${document.body.dataset.objectiveSeat ?? ''}`;
+    if (useTransientCache && cache.objectivePlace && cache.objectiveKey === objKey) { objectivePlace = cache.objectivePlace; return cache.objectiveSeat; }
+    const prevBatching = batching; batching = false;
     objectivePlace = { left: score ? score.left + score.width / 2 : width / 2, top: pips ? pips.bottom + PIPS_GAP : score?.bottom || 64,
-      // (the network strip's touch tile stands beside the map, clear of the tab: the 52 px it once took from the tab cut its
-      // copy to "CONTROL 2" at 844x390, gauntlet r7)
       width: objectiveWidth(score?.width || 344) };
     let seat = '';
     if (node && score && wideTop(touch, document.body)) {
@@ -656,12 +672,9 @@ export function installBattleHudLayout(root: HTMLElement): void {
       if (box.width > 0 && box.right <= score.left - CORNER_GAP) seat = 'corner';
       else if (document.fonts?.status === 'loading') seatAwaitsFaces = true;
     }
-    // (a Standard battle's plate shows only in the corner: battleHudLayout.css .quiet)
     const shown = node && !node.classList?.contains('quiet') ? node : null;
     const key = `${width}x${height}|${shown?.dataset.mode}`;
     if (shown && touch && width > height && height <= OBJECTIVE_COMPACT_H && map && map.left < width / 2 && key !== objectiveTopKey) {
-      // (the map's width, so the plate and the map are one column: at the parked chip's 106 px the plate overhung the 84 px
-      // map by 22 px at 568x256, gauntlet r13; the chip's width only where a word of the copy does not fit the map's)
       const seatAt = (seatWidth: number) => ({ left: map.left + seatWidth / 2, top: map.bottom + OBJECTIVE_SEAT_GAP, width: seatWidth });
       let place = seatAt(map.width);
       writeObjective('side', place);
@@ -669,18 +682,15 @@ export function installBattleHudLayout(root: HTMLElement): void {
         place = seatAt(PARKED_CHIP_W);
         writeObjective('side', place);
       }
-      // (and over a flight's console: the gunship's weapon cards stood 2.5 px under it at 568x256, gauntlet r11)
-      // (the joystick's place where it is hidden, spectating, in Watch or a flight: the seat as the battle's, never one
-      // that a hidden stick frees, which seated the spectate bar's and one locale's Watch objective under the map at
-      // 568x256 and the rest under the score, gauntlet r18)
       const floor = Math.min(read('.cot-touch.on .joy')?.top ?? height - TOUCH_JOY_FOOTPRINT, read('.cot-touch.on .fire.alt')?.top ?? height,
         read('.cot-flight-hud:not([hidden]) .flight-console')?.top ?? height, height) - 8;
-      // (never kept from a measure the HUD's faces have not reached yet: a fallback face wraps wider)
       if (shown.getBoundingClientRect().bottom <= floor) { seat = 'side'; objectivePlace = place; }
       else if (document.fonts?.status !== 'loading') objectiveTopKey = key;
       else seatAwaitsFaces = true;
     }
     writeObjective(seat, objectivePlace);
+    batching = prevBatching;
+    if (!touch) { cache.objectiveKey = objKey; cache.objectiveSeat = seat; cache.objectivePlace = objectivePlace; }
     return seat;
   }
   function writeObjective(seat: string, place: { left: number; top: number; width: number }) {
@@ -688,20 +698,16 @@ export function installBattleHudLayout(root: HTMLElement): void {
       if (seat) document.body.dataset.objectiveSeat = seat;
       else delete document.body.dataset.objectiveSeat;
     }
-    // (as the pass's own write formats them)
     setBodyVar('--hud-objective-top', `${place.top}px`);
     setBodyVar('--hud-objective-left', `${place.left}px`);
     setBodyVar('--hud-objective-width', `${Math.floor(place.width)}px`);
-    // A tab too narrow for its parts on one line stacks them (hud.ts setObjectiveValue estimates the same at each copy;
-    // the planner decides it again whenever it places the tab, as a copy can land before the tab's width does: gauntlet
-    // r3 still read "0 ALIVE" over "· 0/1 SAFE" on the phones).
     const node = hudQuery<HTMLElement>('.cot-mode-status.show');
     const copy = (typeof node?.querySelector === 'function' ? node.querySelector('.mv')?.textContent : '') ?? '';
     if (node?.classList && seat !== 'side') {
       const over = seat !== 'corner' && objectiveCopyOver(node.querySelector?.('.mv') ?? node, copy, place.width);
-      node.classList.toggle('stacked', over && copy.includes('·'));
-      // (and a copy of one part wraps between its words, as hud.ts setObjectiveValue decides at each copy)
-      node.classList.toggle('wraps', over && !copy.includes('·'));
+      const wantStacked = over && copy.includes('·'), wantWraps = over && !copy.includes('·');
+      if (node.classList.contains('stacked') !== wantStacked) node.classList.toggle('stacked', wantStacked);
+      if (node.classList.contains('wraps') !== wantWraps) node.classList.toggle('wraps', wantWraps);
     }
   }
   /** A node's box when it shows (laid out, not hidden or transparent), else null. */
@@ -718,7 +724,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
    * the switch then takes the mirror seat left of the sight where that keeps 3 px from every panel and feed there, and
    * otherwise waits hidden until the lane clears (its key still cycles the view). Touch seats it left of the sight already.
    */
-  function seatScopeVision(width: number, height: number, touch: boolean): void {
+  function seatScopeVision(width: number, height: number, touch: boolean): string {
     const vision = hudQuery<HTMLElement>('.cot-scope-vision');
     let seat = '';
     let rise = 0;
@@ -761,22 +767,16 @@ export function installBattleHudLayout(root: HTMLElement): void {
         }
       }
     }
-    setBodyVar('--hud-vision-rise', rise ? `${rise}px` : '');
-    setBodyVar('--hud-vision-shift', shift ? `${shift}px` : '');
-    if ((document.body.dataset.scopeVision ?? '') !== seat) {
-      if (seat) document.body.dataset.scopeVision = seat;
-      else delete document.body.dataset.scopeVision;
-    }
+    batch.bodyVar('--hud-vision-rise', rise ? `${rise}px` : '');
+    batch.bodyVar('--hud-vision-shift', shift ? `${shift}px` : '');
+    batch.bodyData('scopeVision', seat);
+    return seat;
   }
-  /** The kill ribbon (hudKillRibbon.ts) holds one place centre low; it steps aside while a notice this pass placed meets
-   *  that place (one notice slot, SPEC 12.2.2): the detection, an alert, the countdown, a medal card. */
   function yieldKillRibbon(): void {
     const ribbon = root.querySelector<HTMLElement>('.cot-ribbon');
     if (!ribbon) return;
-    // (a ribbon that is not showing has nothing to yield: no measure, the pass's late layout read among them; the nav-perf
-    // census found this read forcing the layout of every pass between a battle's end and the garage)
     if (!ribbon.classList.contains('on')) {
-      if (ribbon.classList.contains('yield')) ribbon.classList.remove('yield');
+      batch.elClass(ribbon, 'yield', false);
       return;
     }
     const place = ribbon.getClientRects().length ? ribbon.getBoundingClientRect() : null;
@@ -787,25 +787,33 @@ export function installBattleHudLayout(root: HTMLElement): void {
         if (box && apart(place, box) < 8) { meets = true; break; }
       }
     }
-    if (ribbon.classList.contains('yield') !== meets) ribbon.classList.toggle('yield', meets);
+    batch.elClass(ribbon, 'yield', meets);
   }
   /** The range that measures a feed row's copy (publishSightFurniture), made once (none in a stub document). */
   let plateRange: Range | null = null;
-  /** Measures the furniture the reticle keeps clear of (sightFurniture.ts), once per relayout, on a touch layout the
-   *  sixth-sense notice its seated warning chip yields to, and on either the centre notices the scope's arms end short of. */
-  function publishSightFurniture(touch: boolean): void {
+  function publishSightFurniture(touch: boolean, useCached = false): void {
     clearSightFurniture();
-    for (const node of hudQueryAll(SIGHT_FURNITURE)) {
-      const box = shownBox(node);
-      if (!box) continue;
-      // (a round control's ring keeps the reticle's marks the layout's 8 px off, their 3 px gap and ROUND_CONTROL_PAD:
-      // the scope's line ended 5 px over the second FIRE's ring at 320x568, gauntlet r14)
-      const pad = node.matches?.('.cot-touch.on .round') ? ROUND_CONTROL_PAD : 0;
-      addSightFurniture(box.left - pad, box.top - pad, box.right + pad, box.bottom + pad);
-    }
-    for (const node of hudQueryAll(PLATE_OBSTACLES)) {
-      const box = shownBox(node);
-      if (box) addPlateObstacle(box.left, box.top, box.right, box.bottom);
+    if (useCached && cache.sightFurniture && cache.plateObstacles) {
+      for (const b of cache.sightFurniture) addSightFurniture(b[0], b[1], b[2], b[3]);
+      for (const b of cache.plateObstacles) addPlateObstacle(b[0], b[1], b[2], b[3]);
+    } else {
+      const sf: Array<[number, number, number, number]> | null = touch ? null : [];
+      const po: Array<[number, number, number, number]> | null = touch ? null : [];
+      for (const node of hudQueryAll(SIGHT_FURNITURE)) {
+        const box = shownBox(node);
+        if (!box) continue;
+        const pad = node.matches?.('.cot-touch.on .round') ? ROUND_CONTROL_PAD : 0;
+        const x0 = box.left - pad, y0 = box.top - pad, x1 = box.right + pad, y1 = box.bottom + pad;
+        addSightFurniture(x0, y0, x1, y1);
+        sf?.push([x0, y0, x1, y1]);
+      }
+      for (const node of hudQueryAll(PLATE_OBSTACLES)) {
+        const box = shownBox(node);
+        if (!box) continue;
+        addPlateObstacle(box.left, box.top, box.right, box.bottom);
+        po?.push([box.left, box.top, box.right, box.bottom]);
+      }
+      if (!touch) { cache.sightFurniture = sf; cache.plateObstacles = po; }
     }
     // (each row by its copy's extent, not the lane-wide row box; a row standing aside for the target plate is laid out
     // still, and is published as it is)
@@ -1046,38 +1054,34 @@ export function installBattleHudLayout(root: HTMLElement): void {
   /** The guidance's inputs this pass (guidancePlan.ts): the HUD measured in the receipt's three classes, the card's and
    *  the toasts' natural sizes while they show. `sight`: the sight's keep-out, kept clear where there is room. */
   function guidanceInput(width: number, height: number, top: number, sight: readonly GuidanceBox[]): GuidanceInput {
-    const measure = (selector: string): GuidanceBox[] => {
-      const out: GuidanceBox[] = [];
-      for (const node of document.querySelectorAll(selector)) {
-        const box = shownBox(node);
-        if (box) out.push({ x0: box.left, y0: box.top, x1: box.right, y1: box.bottom });
-      }
-      return out;
-    };
-    // the card at its natural width: its height there, from the height it has at the width it shows (its words reflow).
-    // While its overlay is open but the card measures nothing for a pass (a step's swap, a pause's hide and show), the
-    // last size stands: a pass without it set the toasts in the card's own row, and the next put the card back on them.
-    const cardNode = document.querySelector<HTMLElement>(GUIDANCE_CARD);
+    const cardNode = hudQuery<HTMLElement>(GUIDANCE_CARD);
     const acting = cardNode?.closest<HTMLElement>('.cot-tut')?.dataset.mode === 'act';
     const cardWide = Math.min(acting ? GUIDANCE_CARD_ACT_W : GUIDANCE_CARD_W, width - 32);
     const step = cardNode?.closest<HTMLElement>('.cot-tut')?.dataset.step ?? '';
-    // (274) read at the full type: the card writes its natural height (tutorialOverlay.ts fit, data-natural-h) before its
-    // fit takes any step, so a fitted card never reads as a shorter one
     const natural = Number(cardNode?.dataset.naturalH) || cardNode?.scrollHeight || 0;
     guidanceCardNatural = cardNaturalSize(guidanceCardNatural,
       cardNode ? { step, width: cardNode.offsetWidth, scrollHeight: natural } : null, cardWide);
     const measured = guidanceCardNatural && guidanceCardNatural.step === step ? guidanceCardNatural.size : null;
     const card = guidanceCardSize = heldCardSize(guidanceCardSize, !!cardNode, measured);
-    // the toasts: the battle's region while it holds a notice (the parked aim chip among them: notices-polish-277, one place)
     const region = hudQuery<HTMLElement>('.cot-battle-notices');
     const toastNodes = region ? [...region.children] : [];
     const toasts = toastNodes.length && region
       ? { w: Math.min(420, width - 32), h: toastNodes.reduce((sum, node) => sum + (node as HTMLElement).offsetHeight, 0) + 8 * (toastNodes.length - 1) }
       : null;
-    // the caption line (notices-audit-275, ui/captionLine.ts) while it holds a line: its height at its natural width
-    const captionNode = document.querySelector<HTMLElement>('.cot-caption-line');
+    const captionNode = hudQuery<HTMLElement>('.cot-caption-line');
     const captions = captionNode && !captionNode.hidden && captionNode.childElementCount
       ? { w: Math.min(GUIDANCE_CAPTION_W, width - 32), h: captionNode.offsetHeight || 32 } : null;
+    if (!card && !toasts && !captions) {
+      return { width, height, top, hard: [], soft: [], never: [], card: null, toasts: null, captions: null, sight, lane: conditionLaneBox, seat: eventSeatBox };
+    }
+    const measure = (selector: string): GuidanceBox[] => {
+      const out: GuidanceBox[] = [];
+      for (const node of hudQueryAll(selector)) {
+        const box = shownBox(node);
+        if (box) out.push({ x0: box.left, y0: box.top, x1: box.right, y1: box.bottom });
+      }
+      return out;
+    };
     return { width, height, top, hard: measure(GUIDANCE_HARD), soft: [...measure(GUIDANCE_SOFT), ...sight],
       never: measure(GUIDANCE_CONTROLS), card, toasts, captions, sight, lane: conditionLaneBox, seat: eventSeatBox };
   }
@@ -1115,19 +1119,25 @@ export function installBattleHudLayout(root: HTMLElement): void {
       setBodyVar('--hud-caption-width', `${Math.floor(captions.x1 - captions.x0)}px`);
     } else if (plan?.captionsWait) flags.push('captions-wait');
     const value = flags.join(' ');
-    if ((document.body.dataset.hudGuidance ?? '') !== value) {
-      if (value) document.body.dataset.hudGuidance = value;
-      else delete document.body.dataset.hudGuidance;
-    }
-    // (the plan's boxes, for the browser receipt: tools/hud-guidance.browser.mjs reads them beside the rendered ones)
+    setBodyData('hudGuidance', value);
     const box = (b: { x0: number; y0: number; x1: number; y1: number; tier?: number; fit?: string } | null) =>
       b ? [Math.round(b.x0), Math.round(b.y0), Math.round(b.x1), Math.round(b.y1), b.tier ?? -1, b.fit ?? 'full'] : null;
-    const record = JSON.stringify({ card: box(card), toasts: box(toasts), wait: !!plan?.toastsWait, captions: box(captions), yields });
-    if (document.body.dataset.hudGuidancePlan !== record) document.body.dataset.hudGuidancePlan = record;
+    setBodyData('hudGuidancePlan', JSON.stringify({ card: box(card), toasts: box(toasts), wait: !!plan?.toastsWait, captions: box(captions), yields }));
   }
-  function setBodyVar(name: string, value: string) {
-    if (document.body.style.getPropertyValue(name) !== value) document.body.style.setProperty(name, value);
-  }
+  const setBodyVarNow = (name: string, value: string) => { if (document.body.style.getPropertyValue(name) !== value) document.body.style.setProperty(name, value); };
+  const setBodyVar = (name: string, value: string) => { if (batching) batch.bodyVar(name, value); else setBodyVarNow(name, value); };
+  const setBodyData = (key: string, value: string) => {
+    if (batching) batch.bodyData(key, value);
+    else if ((document.body.dataset[key] ?? '') !== value) { if (value) document.body.dataset[key] = value; else delete document.body.dataset[key]; }
+  };
+  const setBodyAttr = (name: string, on: boolean) => { if (batching) batch.bodyAttr(name, on); else if (document.body.hasAttribute(name) !== on) document.body.toggleAttribute(name, on); };
+  const setElAttr = (el: Element | null | undefined, name: string, on: boolean) => {
+    if (batching) batch.elAttr(el, name, on); else el?.toggleAttribute?.(name, on);
+  };
+  const setElClass = (el: Element | null | undefined, cls: string, on: boolean) => {
+    if (batching) batch.elClass(el, cls, on);
+    else if (el?.classList && el.classList.contains(cls) !== on) el.classList.toggle(cls, on);
+  };
   /** Writes the plan; the countdown and the medal card only while they are up (`up`), as the plan
    *  places those when first read. Tops, widths and scales only: every element keeps to the window's centre line
    *  (noticeCentreLine.ts; battleHudLayout.css centres them all). */
@@ -1144,7 +1154,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
       !shown ? '?' : place ? `${place.clearance}${place.sharesNotices ? 's' : ''}` : '-';
     const alertTier = up.countdown ? plan.countdownAlertClearance : plan.clearance;
     const tiers = `d${plan.clearance} a${alertTier < 0 ? '-' : alertTier} c${tier(up.countdown, up.countdown ? dial : null)} m${tier(up.medal, medal)}${medal && medalWaits ? `w${medalFeedWait ? 'f' : ''}` : ''}`;
-    if (document.body.dataset.hudNoticeTiers !== tiers) document.body.dataset.hudNoticeTiers = tiers;
+    setBodyData('hudNoticeTiers', tiers);
     if (up.countdown) {
       setBodyVar('--hud-countdown-top', dial ? `${Math.round(dial.y)}px` : '22%');
       setBodyVar('--hud-countdown-scale', dial ? String(dial.scale) : '1');
@@ -1185,6 +1195,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
       document.body.toggleAttribute('data-cot-battle-layout', visible);
     }
     if (!visible) {
+      cache.invalidate();
       clearSightFurniture();
       setSightNotice(false);
       settleSightFurniture();
@@ -1217,10 +1228,15 @@ export function installBattleHudLayout(root: HTMLElement): void {
     // measure the same viewport the HUD root is sized to: a pinch leaves both unchanged.
     const { width, height } = layoutViewportSize(window);
     const touch = document.body.classList.contains('cot-touch-layout');
+    touchActive = touch;
     readsThisPass.clear();
     reuseReads = !touch;
+    batch.reset();
     // a new window size (a resize, a keyboard, a toolbar) is a new plan input
     if (width * 65536 + height !== lastSize) planInputs = true;
+    const contextKey = `${width}x${height}|${document.body.dataset.cotWidth ?? ''}|${document.body.dataset.cotHeight ?? ''}|${root.classList.contains('rosters-expanded') ? 1 : 0}|${document.documentElement?.dataset?.watch ?? ''}`;
+    useTransientCache = cache.beginPass(!touch && !planInputs && !settled, contextKey);
+    batching = !touch;
     // (couch-panes-272: a split-screen pane keeps the solo HUD's sizes, Kevin's "dont squish the uis": its tray stays the
     // TV's inline one, and the pane gives up parts by priority where they do not fit, src/app/couchPaneViews.ts)
     const tray = width < 1000 && !document.body.hasAttribute('data-couch-pane') ? 'stacked' : 'inline';
@@ -1255,10 +1271,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
     const mapLarge = !!map && width <= MAP_TAKES_LANES_W && !(touch && (width > height ? height <= 340 : width <= 340))
       && root.querySelector<HTMLElement>('.cot-minimap')?.dataset.zoom === MAP_LARGE_STEP;
     const mapSide = !map || !mapLarge ? '' : map.left + map.width / 2 > width / 2 ? 'right' : 'left';
-    if ((document.body.dataset.hudMapLarge ?? '') !== mapSide) {
-      if (mapSide) document.body.dataset.hudMapLarge = mapSide;
-      else delete document.body.dataset.hudMapLarge;
-    }
+    setBodyData('hudMapLarge', mapSide);
     // (the spectate bar, centred on the floor, ends 8 px short of a map in its band: at 720 px it met the map's larger step
     // at 1440x900, gauntlet r14's overlap receipt)
     const specRoom = map && map.left > width / 2 && map.bottom > height - 16 - 64 ? 2 * (map.left - 8 - width / 2) : 0;
@@ -1273,7 +1286,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
     // (where the top is wide; elsewhere the strip is the zone chips alone, hung under the objective plate, which stays on the
     // score plate's edge: gauntlet r3)
     const wide = wideTop(touch, document.body);
-    setBodyVar('--hud-pips-top', `${Math.round(scoreBottom + PIPS_GAP)}px`);
+    setBodyVarNow('--hud-pips-top', `${Math.round(scoreBottom + PIPS_GAP)}px`);
     const pips = wide ? read('.cot-pips.show') : null;
     const objectiveSeat = seatObjective(touch, width, height, map, score, pips);
     const objective = read('.cot-mode-status.show');
@@ -1290,11 +1303,11 @@ export function installBattleHudLayout(root: HTMLElement): void {
         && objective.right + 6 + chipsNow.width <= width - 12;
       const overMap = touch && height >= width && width <= 340 && objectiveSeat === '' && !!objective && !!chipsNow;
       chipsBeside = besideRight || overMap;
-      setBodyVar('--hud-pips-top', `${Math.round(besideRight && objective && chipsNow ? objective.top + (objective.height - chipsNow.height) / 2
+      setBodyVarNow('--hud-pips-top', `${Math.round(besideRight && objective && chipsNow ? objective.top + (objective.height - chipsNow.height) / 2
         : overMap && objective ? objective.bottom + 8 : under + PIPS_GAP)}px`);
       // (over the map on its left edge: at 8 px the chips' row stood 4 px left of the map under it, gauntlet r14 at 320x568)
-      setBodyVar('--hud-pips-left', besideRight && objective ? `${Math.round(objective.right + 6)}px` : overMap ? `${Math.round(map?.left ?? 12)}px` : '');
-      setBodyVar('--hud-pips-shift', chipsBeside ? '0px' : '');
+      setBodyVarNow('--hud-pips-left', besideRight && objective ? `${Math.round(objective.right + 6)}px` : overMap ? `${Math.round(map?.left ?? 12)}px` : '');
+      setBodyVarNow('--hud-pips-shift', chipsBeside ? '0px' : '');
       chips = chipsBeside ? null : read('.cot-pips.show');
     }
     const head = Math.max(scoreBottom, pips?.bottom || 0, chips?.bottom || 0);
@@ -1322,7 +1335,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
       // windows and under the score at the narrower ones, the one bar jumped between the two; r2 had found the floor seat
       // lifted over the map floating mid-screen at 1024x600).
       const seatTop = watchView === 'drone';
-      if (document.body.hasAttribute('data-watch-top') !== seatTop) document.body.toggleAttribute('data-watch-top', seatTop);
+    if (document.body.hasAttribute('data-watch-top') !== seatTop) setBodyAttr('data-watch-top', seatTop);
       const watchTop = Math.ceil(Math.max(headTop, crosses(fixedMap) && fixedMap.top < height / 2 ? fixedMap.bottom : 0,
         crosses(toolbar) && toolbar.top < height / 2 ? toolbar.bottom : 0) + 8);
       setBodyVar('--hud-watch-top', `${watchTop}px`);
@@ -1334,18 +1347,22 @@ export function installBattleHudLayout(root: HTMLElement): void {
     // the detection, the event lane, the tutorial's card and the caption line all plan under or round it
     // (its neighbours are the HUD's fixed instruments and controls alone, HUD_FIXED: a view's controls, the binoculars'
     // readout among them, and the passing cards yield to it as the other seats do, airSupportHud.css --hud-*-bottom)
-    const fixedBoxes = HUD_FIXED.split(',').flatMap((selector) => {
-      const all = hudQueryAll(selector);
-      return all.length ? all : [hudQuery(selector)].filter((node): node is Element => !!node);
-    }).map((node) => shownBox(node)).filter((box): box is DOMRect => !!box)
-      .map((box) => ({ x0: box.left, y0: box.top, x1: box.right, y1: box.bottom }));
-    const lane = conditionLane(width, height, top, touch ? CONDITION_LANE_H.touch : CONDITION_LANE_H.mouse, fixedBoxes);
+    let fixedBoxes: GuidanceBox[];
+    let lane: GuidanceBox;
+    if (useTransientCache && cache.fixedBoxes && cache.lane && cache.laneTop === top && cache.laneTouch === touch) {
+      fixedBoxes = cache.fixedBoxes; lane = cache.lane;
+    } else {
+      const fixedNodes = hudHosts(document) ? hudQueryAll(HUD_FIXED)
+        : HUD_FIXED.split(',').flatMap((s) => { const all = hudQueryAll(s); return all.length ? all : [hudQuery(s)].filter((n): n is Element => !!n); });
+      fixedBoxes = fixedNodes.map((n) => shownBox(n)).filter((b): b is DOMRect => !!b).map((b) => ({ x0: b.left, y0: b.top, x1: b.right, y1: b.bottom }));
+      lane = conditionLane(width, height, top, touch ? CONDITION_LANE_H.touch : CONDITION_LANE_H.mouse, fixedBoxes);
+      if (!touch) { cache.fixedBoxes = fixedBoxes; cache.lane = lane; cache.laneTop = top; cache.laneTouch = touch; }
+    }
     conditionLaneBox = lane;
     setBodyVar('--hud-condition-lane-top', `${Math.round(lane.y0)}px`);
     setBodyVar('--hud-condition-lane-bottom', `${Math.round(lane.y1)}px`);
-    // (a lane under a warning's one-row width: its notices' narrow form, battleHudLayout.css)
     const narrowLane = lane.x1 - lane.x0 < 320;
-    if (document.body.hasAttribute('data-lane-narrow') !== narrowLane) document.body.toggleAttribute('data-lane-narrow', narrowLane);
+    setBodyAttr('data-lane-narrow', narrowLane);
     const noticeFloor = lane.y1;
     // the rosters start under a riding bar that crosses their columns (gauntlet r1: 900x700 hung the bar over both)
     const earsBox = read('.cot-ear.l') ?? read('.cot-ear.r');
@@ -1376,7 +1393,9 @@ export function installBattleHudLayout(root: HTMLElement): void {
     let systemsWidth = Math.min(440, width - 24);
     let systemsTop = (ammo?.top ?? height - 80) - systemsHeight - 8;
     const systemsElement = hudQuery<HTMLElement>('.cot-vehicle-controls');
-    const naturalWidth = systemsElement ? systemsElement.scrollWidth + 2 : 0;
+    const naturalWidth = useTransientCache && cache.systemsNaturalWidth >= 0
+      ? cache.systemsNaturalWidth : (systemsElement ? systemsElement.scrollWidth + 2 : 0);
+    if (!touch) cache.systemsNaturalWidth = naturalWidth;
     let dockWidth = Math.min(systemsWidth, naturalWidth);
     // (centred on the tray by the row's own rendered width: the 2 px margin dockWidth carries would set it 1 px left)
     let systemsLeft = Math.max(12, Math.min(width - dockWidth - 12,
@@ -1684,7 +1703,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
     setBodyVar('--hud-right-inset', rightInset ? `${rightInset}px` : '');
     // (mobile-hpbars-284) the speedometer leaves where a phone's left kit fits only over it, and the tray's tile shows where
     // the kit still does not fit (battleHudLayout.css); off a phone neither, and no tile stays folded
-    if (document.body.hasAttribute('data-cot-speedometer-off') !== gaugeOff) document.body.toggleAttribute('data-cot-speedometer-off', gaugeOff);
+    setBodyAttr('data-cot-speedometer-off', gaugeOff);
     const trayButton = hudQuery<HTMLButtonElement>('.cot-touch .quick.tray');
     if (trayButton && trayButton.hidden === trayShown) trayButton.hidden = !trayShown;
     if (!thumbZones && trayFolded) { for (const node of hudQueryAll('[data-tray]')) node.removeAttribute('data-tray'); trayFolded = false; }
@@ -1716,7 +1735,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
     // (combined-arms-276's overlap probe at 390x844: Drone's fifth control took a second column and the six call-ins ran
     // 24 px off the left edge)
     const rackRoom = systemsLeft - 8 - 12;
-    const rackSlots = systemsSlot === 'edge' ? document.querySelectorAll('.cot-strike-rack .strike-slot:not([hidden])').length : 0;
+    const rackSlots = systemsSlot === 'edge' ? hudQueryAll('.cot-strike-rack .strike-slot:not([hidden])').length : 0;
     const rackRows = rackSlots ? Math.ceil(rackSlots / Math.max(1, Math.floor((rackRoom + 3) / (TOUCH_TARGET + 3)))) : 1;
     setBodyVar('--hud-strike-rack-room', rackRows > 1 ? `${rackRoom}px` : '');
     // (air-support-seats-276) with the binoculars up on a touch layout, the call-ins, the readout and CALL are seated by
@@ -1753,10 +1772,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
     seatVar('rack', strikeSeats?.rack);
     seatVar('readout', strikeSeats?.readout);
     seatVar('call', strikeSeats?.call);
-    if ((document.body.dataset.strikeSeats === '1') !== !!strikeSeats) {
-      if (strikeSeats) document.body.dataset.strikeSeats = '1';
-      else delete document.body.dataset.strikeSeats;
-    }
+    setBodyData('strikeSeats', strikeSeats ? '1' : '');
     setBodyVar('--hud-strike-rack-rows', rackRows > 1 ? String(rackRows) : '');
     let systemsCount = 0;
     // (what one row cannot hold sits beside the touch chrome, left of it and level with it, where that leaves a 44 px
@@ -1842,13 +1858,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
     const chat = !!read('.cot-room-chat:not([hidden])');
     const toastHost = root.querySelector<HTMLElement>('.cot-si-toasthost');
     const toastCount = toastHost?.childElementCount || 0;
-    const setRows = (host: Element | null, rows: number) => {
-      if (!host) return;
-      for (let index = 0; index < host.children.length; index++) {
-        const item = host.children[index] as HTMLElement;
-        item.hidden = index >= rows;
-      }
-    };
+    const setRows = setRowsGuarded;
     const killLeft = root.querySelector('.cot-kill-lane.l');
     const killRight = root.querySelector('.cot-kill-lane.r');
     // (the gunship lens's zoom and range row under the sight is a floor for a lane it reaches into: 844x390's left lane
@@ -1898,13 +1908,20 @@ export function installBattleHudLayout(root: HTMLElement): void {
     // (a gap that starts over the controls row starts on the edge of the control under it, the row's next cell, each cell
     // where this pass seats the row: at 900x700 the speedometer's 16 px gutter ended in the 5 px between two cells, the
     // strip and the ribbon 3-4 px off the cell under them, gauntlet r17)
-    const rowLeft = typeof systemsElement?.getBoundingClientRect === 'function' ? systemsElement.getBoundingClientRect().left : 0;
-    const cellLefts: number[] = [];
-    const cells = touch ? null : systemsElement?.children;
-    for (let at = 0; at < (cells?.length ?? 0); at++) {
-      const cell = cells![at];
-      const box = typeof cell.getClientRects === 'function' && cell.getClientRects().length ? cell.getBoundingClientRect() : null;
-      if (box && box.width >= 1) cellLefts.push(box.left - rowLeft + systemsLeft);
+    const cellKey = `${systemsLeft}`;
+    let cellLefts: number[];
+    if (!touch && useTransientCache && cache.cellLefts && cache.cellLeftsKey === cellKey) {
+      cellLefts = cache.cellLefts;
+    } else {
+      const rowLeft = typeof systemsElement?.getBoundingClientRect === 'function' ? systemsElement.getBoundingClientRect().left : 0;
+      cellLefts = [];
+      const cells = touch ? null : systemsElement?.children;
+      for (let at = 0; at < (cells?.length ?? 0); at++) {
+        const cell = cells![at];
+        const box = typeof cell.getClientRects === 'function' && cell.getClientRects().length ? cell.getBoundingClientRect() : null;
+        if (box && box.width >= 1) cellLefts.push(box.left - rowLeft + systemsLeft);
+      }
+      if (!touch) { cache.cellLefts = cellLefts; cache.cellLeftsKey = cellKey; }
     }
     const onCell = (place: { width: number; x: number; bottom: number }) => {
       const left = place.x - place.width / 2, right = place.x + place.width / 2;
@@ -1926,16 +1943,16 @@ export function installBattleHudLayout(root: HTMLElement): void {
     // receipt's returned-combined).
     // (notices-276) and over every control a view brings in its column (hudViewControls.ts, the boxes where they stand this
     // pass: the binoculars' call-in rack stood 15 px under the ribbon at 1920x1080), as over the flight's console
-    const viewControls = hudQueryAll(VIEW_CONTROL_SELECTOR).map((node) => shownBox(node)).filter((box): box is DOMRect => !!box);
+    const viewControls = useTransientCache && cache.viewControls
+      ? cache.viewControls
+      : hudQueryAll(VIEW_CONTROL_SELECTOR).map((node) => shownBox(node)).filter((box): box is DOMRect => !!box);
+    if (!touch) cache.viewControls = viewControls;
     let ribbonTop = Math.min(ribbonGap.bottom + RIBBON_LIFT, flightConsole?.top ?? Infinity);
     for (const box of [...viewControls].sort((a, b) => b.top - a.top)) {
-      if (box.right > ribbon.x - ribbon.width / 2 && box.left < ribbon.x + ribbon.width / 2 && box.top < ribbonTop
-        && box.bottom > ribbonTop - RIBBON_LIFT - RIBBON_H - 8) ribbonTop = box.top;
+      if (box.right > ribbon.x - ribbon.width / 2 && box.left < ribbon.x + ribbon.width / 2 && box.top < ribbonTop && box.bottom > ribbonTop - RIBBON_LIFT - RIBBON_H - 8) ribbonTop = box.top;
     }
-    const ribbonShows = !touch && document.body.dataset.cotHeight !== 'short'
-      && ['tablet', 'laptop', 'desktop'].includes(document.body.dataset.cotWidth ?? '');
-    const ribbonFloor = ribbonShows && ribbon.width >= RIBBON_LEAST && ribbon.x + ribbon.width / 2 > width - sideWidth - 12
-      ? ribbonTop - RIBBON_LIFT - RIBBON_H - 8 : height;
+    const ribbonShows = !touch && document.body.dataset.cotHeight !== 'short' && ['tablet', 'laptop', 'desktop'].includes(document.body.dataset.cotWidth ?? '');
+    const ribbonFloor = ribbonShows && ribbon.width >= RIBBON_LEAST && ribbon.x + ribbon.width / 2 > width - sideWidth - 12 ? ribbonTop - RIBBON_LIFT - RIBBON_H - 8 : height;
     const scopeVision = read('.cot-scope-vision');
     const reportShown = !!hudQuery('.cot-si-cardhost')?.childElementCount || !!read('.cot-si-log.open');
     const rightBottom = Math.min(rightFloor(height, width, map), ribbonFloor,
@@ -1952,12 +1969,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
       watchLow && watchLow.right > width - sideWidth ? watchLow.top - 8 : height);
     const rosterStart = rosterTopRight ?? earRight?.top ?? scoreBottom + 8;
     const rosterCount = Number(root.querySelector<HTMLElement>('.cot-ear.r')?.dataset.count) || 0;
-    // (a row is never squeezed under 16 px, a dense roster's under 13: at 12 px the enemy roster's lines touched, gauntlet
-    // r1 at 1280x720). The roster at 16 px rows and the global feed's room between it and the report, where they leave the
-    // report a readable dock; else at its dense rows; else the feed gives way (fourteen a side at 1024x600 left the report
-    // 40 px, the layout receipt).
-    const rosterRows = Math.min(14, rosterCount);
-    const roomy = 22 + rosterRows * ROSTER_ROW_MIN, dense = 22 + rosterRows * rosterRowLeast(rosterCount);
+    const rosterRows = Math.min(14, rosterCount), roomy = 22 + rosterRows * ROSTER_ROW_MIN, dense = 22 + rosterRows * rosterRowLeast(rosterCount);
     const readable = (roster: number, room: number) => rightBottom - (rosterStart + roster + room) >= REPORT_READABLE;
     const [rosterMinimum, feedRoom] = !earRight ? [0, 0] : root.querySelector('.cot-ear.r.icon-grid') ? [124, REPORT_FEED_ROOM]
       : readable(roomy, REPORT_FEED_ROOM) ? [roomy, REPORT_FEED_ROOM] : readable(dense, REPORT_FEED_ROOM) ? [dense, REPORT_FEED_ROOM] : [dense, 8];
@@ -1965,14 +1977,11 @@ export function installBattleHudLayout(root: HTMLElement): void {
     // widest slot, it starts below their stacked band (mouseNoticeStackBand) while that leaves it a tight card's height,
     // so the detection and the alert stack under the objective instead of splitting round it.
     const reportCeiling = Math.max(top + 12, rosterStart + rosterMinimum + feedRoom, networkBottom + 8);
-    const reportHost = touch ? null : read('.cot-si-cardhost');
-    const noticeBand = reportHost ? mouseNoticeStackBand(width, height, top, height <= 550 || width <= 480) : null;
-    const reportUnderBand = !!noticeBand && reportHost!.left < width / 2 + noticeBand.halfWidth
-      && rightBottom - noticeBand.bottom >= REPORT_DOCK_MIN;
+    const reportHost = touch ? null : read('.cot-si-cardhost'), noticeBand = reportHost ? mouseNoticeStackBand(width, height, top, height <= 550 || width <= 480) : null;
+    const reportUnderBand = !!noticeBand && reportHost!.left < width / 2 + noticeBand.halfWidth && rightBottom - noticeBand.bottom >= REPORT_DOCK_MIN;
     // The dock is held only while a report or the open log fills it (the host's cards and the log are observed): an empty
     // dock left the enemy roster 12 px rows and the right kill lane no height at all (gauntlet r1 at 1280x720).
-    const report = reportShown ? battleReportDock(rightBottom, reportUnderBand ? Math.max(reportCeiling, noticeBand!.bottom) : reportCeiling,
-      root.classList.contains('compact-shot-report')) : { top: rightBottom, height: 0, bottom: rightBottom };
+    const report = reportShown ? battleReportDock(rightBottom, reportUnderBand ? Math.max(reportCeiling, noticeBand!.bottom) : reportCeiling, root.classList.contains('compact-shot-report')) : { top: rightBottom, height: 0, bottom: rightBottom };
     const dockReport = !touch;
     const rightKillFloor = dockReport ? report.top - 8 : rightBottom;
     const countdown = read('.cot-prebattle.on');
@@ -2132,7 +2141,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
     setBodyVar('--hud-kill-left-width', wideFeed ? `${wideLeftFeed}px` : touch && width < height && besideColumn < sideWidth ? `${Math.floor(besideColumn)}px` : '');
     // (the global feed's rows stack in a lane too narrow for their two callsigns; the personal lane's killer is "You")
     const rightPitch = touch && (wideFeed ? wideFeedWidth : sideWidth) < FEED_STACK_W ? FEED_STACK_PITCH : 29;
-    killRight?.toggleAttribute?.('data-stack', rightPitch !== 29);
+    setElAttr(killRight, 'data-stack', rightPitch !== 29);
     // (a portrait phone's hit rows at the feed's width, min(320 px, the window less 24): battleHudLayout.css)
     setBodyVar('--hud-feed-width', touch && width < height && besideColumn < Math.min(320, width - 24) ? `${Math.floor(besideColumn)}px` : '');
     // A flight's sight at the centre (aerialHud.css .flight-sight) ends a lane that crosses it: a portrait phone's lanes run
@@ -2178,7 +2187,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
     // right one does; at 242 px both read "Commander…" at 320x568 in Watch's drone, gauntlet r18)
     const leftPitch = touch && width < height && !wideFeed && document.documentElement?.dataset?.watch !== undefined
       && Math.min(besideColumn, KILL_LANE_MAX_W) < FEED_STACK_W ? FEED_STACK_PITCH : 29;
-    killLeft?.toggleAttribute?.('data-stack', leftPitch !== 29);
+    setElAttr(killLeft, 'data-stack', leftPitch !== 29);
     const killRowsLeft = battleNotificationRows(leftSpace - chatReserve - damageReserve - (chat || toastCount ? 8 : 0),
       killLeft?.childElementCount || 0, leftPitch);
     setRows(killLeft, killRowsLeft);
@@ -2186,10 +2195,8 @@ export function installBattleHudLayout(root: HTMLElement): void {
     const killsLeft = Math.min(killHeightLeft, read('.cot-kill-lane.l')?.height || 0);
     const leftTop = leftAnchor + (killsLeft ? killsLeft + 8 : 0);
 
-    root.classList.toggle('tight-shot-report', dockReport && report.height < 220);
-    // (a dock too short for the card's head and its line keeps the head alone: 40 px over the scope's vision switch cut
-    // the line through, gauntlet r4 at 1024x600)
-    root.classList.toggle('micro-shot-report', dockReport && report.height < MICRO_REPORT_H);
+    setElClass(root, 'tight-shot-report', dockReport && report.height < 220);
+    setElClass(root, 'micro-shot-report', dockReport && report.height < MICRO_REPORT_H);
     const rightKillBottom = !plan && countdown && countdown.right > width - sideWidth
       && countdown.bottom > rightAnchor ? Math.min(rightBottom, countdown.top - 8) : rightBottom;
     const rightReach = wideFeed ? width - wideFeedWidth : width - sideWidth;
@@ -2347,12 +2354,8 @@ export function installBattleHudLayout(root: HTMLElement): void {
       touchPlan.oneRow ? 'one-row' : '', touchPlan.dialOverSight ? 'dial-over-sight' : '', touchPlan.cleared ? '' : 'uncleared'].filter(Boolean).join(' ') : '';
     // (one row: the alert stands in the detection's place while it shows, the detection under it)
     const sixthNode = touch ? root.querySelector<HTMLElement>('.cot-sixth') : null;
-    const underAlert = (!!touchPlan?.oneRow || detectionCovers) && !!root.querySelector('.cot-alert.show');
-    if (sixthNode && sixthNode.hasAttribute('data-under-alert') !== underAlert) sixthNode.toggleAttribute('data-under-alert', underAlert);
-    if ((document.body.dataset.touchNotices ?? '') !== touchNotices) {
-      if (touchNotices) document.body.dataset.touchNotices = touchNotices;
-      else delete document.body.dataset.touchNotices;
-    }
+    setElAttr(sixthNode, 'data-under-alert', (!!touchPlan?.oneRow || detectionCovers) && !!root.querySelector('.cot-alert.show'));
+    setBodyData('touchNotices', touchNotices);
     // (274) a mouse layout's guidance: the centre notices keep their places (it has the room) and the card and the
     // toasts go round them
     if (!touch && plan) {
@@ -2377,26 +2380,17 @@ export function installBattleHudLayout(root: HTMLElement): void {
       }
       if (banner?.childElementCount) {
         const placement = medalReady ? 'ready' : 'deferred';
-        if (banner.dataset.placement !== placement) {
-          banner.dataset.placement = placement;
-          banner.dispatchEvent(new Event('cot-banner-placement'));
-        }
+        if (banner.dataset.placement !== placement) { banner.dataset.placement = placement; banner.dispatchEvent(new Event('cot-banner-placement')); }
       }
     } else if (banner?.childElementCount && touchPlan) {
-      // Touch: the card's place off the reticle and the notices (touchNoticePlan.ts), or it waits
       const placement = touchPlan.bannerReady ? 'ready' : 'deferred';
-      if (banner.dataset.placement !== placement) {
-        banner.dataset.placement = placement;
-        banner.dispatchEvent(new Event('cot-banner-placement'));
-      }
+      if (banner.dataset.placement !== placement) { banner.dataset.placement = placement; banner.dispatchEvent(new Event('cot-banner-placement')); }
     } else if (banner?.childElementCount) {
       const bounds = banner.getBoundingClientRect();
       const crosses = (box: DOMRect) => bounds.left < box.right + 8 && bounds.right > box.left - 8;
       for (const selector of ['.cot-kill-lane.l', '.cot-kill-lane.r', '.cot-sixth.on', '.cot-alert.show']) {
         const box = read(selector);
-        if (box && crosses(box) && bannerTop < box.bottom + 12 && bannerTop + bounds.height > box.top - 12) {
-          bannerTop = Math.ceil(box.bottom + 12);
-        }
+        if (box && crosses(box) && bannerTop < box.bottom + 12 && bannerTop + bounds.height > box.top - 12) bannerTop = Math.ceil(box.bottom + 12);
       }
       let fits = bannerTop + bounds.height <= height - 8;
       for (const selector of ['.cot-vehicle-controls', '.cot-shells', '.cot-dp', '.cot-minimap',
@@ -2416,21 +2410,19 @@ export function installBattleHudLayout(root: HTMLElement): void {
     }
     // (the parked chip is the kit's notice in the battle's region, which gives way: battleHudLayout.css)
     const chipNode = slotChip ? hudQuery<HTMLElement>('.cot-battle-notices') : null;
-    const underNotice = !!chipNode && !!root.querySelector('.cot-sixth.on,.cot-alert.show');
-    if (chipNode && chipNode.hasAttribute('data-under-notice') !== underNotice) chipNode.toggleAttribute('data-under-notice', underNotice);
+    setElAttr(chipNode, 'data-under-notice', !!chipNode && !!root.querySelector('.cot-sixth.on,.cot-alert.show'));
     const rosterLeftHeight = battleRosterHeight(height, leftBottom - (read('.cot-ear.l')?.top ?? 52), root.querySelector('.cot-ear.l.icon-grid') ? 124 : 48, Number(root.querySelector<HTMLElement>('.cot-ear.l')?.dataset.count) || 0, root.classList.contains('rosters-expanded'));
     const rosterRightHeight = Math.min(battleRosterHeight(height, rightBottom - rosterStart, root.querySelector('.cot-ear.r.icon-grid') ? 124 : 48, rosterCount, root.classList.contains('rosters-expanded')), dockReport ? Math.max(0, report.top - rosterStart - feedRoom) : Infinity);
     const sharedRoster = read('.cot-ear.l') && read('.cot-ear.r') && !root.querySelector('.cot-ear.icon-grid')
       ? Math.min(rosterLeftHeight, rosterRightHeight) : null;
     const [rosterLeft, rosterRight] = [snapRosterHeight(sharedRoster ?? rosterLeftHeight, '.cot-ear.l'), snapRosterHeight(sharedRoster ?? rosterRightHeight, '.cot-ear.r')];
     const rosterHeights = [rosterLeft[0], rosterRight[0]];
-    markRosterMore('.cot-ear.l', rosterLeft[1]);
-    markRosterMore('.cot-ear.r', rosterRight[1]);
+    markRosterMore('.cot-ear.l', rosterLeft[1], batching ? batch : undefined);
+    markRosterMore('.cot-ear.r', rosterRight[1], batching ? batch : undefined);
     const ribbonNode = root.querySelector<HTMLElement>('.cot-ribbon');
     if (ribbonNode?.classList) {
-      const ribbonWidth = ribbon.width;
-      if (ribbonNode.classList.contains('tight') !== ribbonWidth < RIBBON_TIGHT) ribbonNode.classList.toggle('tight', ribbonWidth < RIBBON_TIGHT);
-      if (ribbonNode.classList.contains('cramped') !== ribbonWidth < RIBBON_LEAST) ribbonNode.classList.toggle('cramped', ribbonWidth < RIBBON_LEAST);
+      setElClass(ribbonNode, 'tight', ribbon.width < RIBBON_TIGHT);
+      setElClass(ribbonNode, 'cramped', ribbon.width < RIBBON_LEAST);
     }
     // (the map's own width, a large map's too: capped at 300, the log stood 50-60 px off a large map's edge, gauntlet r7)
     const reportWidth = !touch && map && map.left > width / 2 && map.bottom > height / 2 && map.width >= REPORT_MIN_W
@@ -2439,8 +2431,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
     // sized within it: 50 px wider, they stood 50 px left of the map under them, gauntlet r5)
     setBodyVar('--hud-report-width', reportWidth ? `${reportWidth}px` : '');
     const portraitNetworkLeft = (mapBox: DOMRect | null, chromeBox: DOMRect | null): number => {
-      const beside = (mapBox?.right ?? 104) + 8;
-      const tile = read('.cot-mp-status.battle .cot-mp-strip')?.width ?? 44;
+      const beside = (mapBox?.right ?? 104) + 8, tile = read('.cot-mp-status.battle .cot-mp-strip')?.width ?? 44;
       return chromeBox && beside + tile + NETWORK_TILE_GAP > chromeBox.left ? mapBox?.left ?? 12 : beside;
     };
     const properties = {
@@ -2497,47 +2488,50 @@ export function installBattleHudLayout(root: HTMLElement): void {
       'toast-height': stack.toastHeight, 'chat-top': leftTop + stack.chatOffset,
       'chat-height': stack.chatHeight,
     };
+    // And the touch-safe helper wrappers keep relayout() strictly read-before-write.
+    const visionOpen = () => { const el = hudQuery<HTMLElement>('.cot-scope-vision'); return !!el && !el.hidden && !touch; };
     const panelVars = panelVarDeclaration(document) ?? document.body.style;
     for (const [name, value] of Object.entries(properties)) {
-      const property = `--hud-${name}`;
-      // (a centre and a centred left are written exact: a floored one sets its element up to 1 px off the centre line)
-      const pixels = `${CENTRING_VARS.has(name) ? value : Math.floor(value)}px`;
+      const property = `--hud-${name}`, pixels = `${CENTRING_VARS.has(name) ? value : Math.floor(value)}px`;
+      if (batching) { batch.bodyVar(property, pixels); continue; }
       const target = PANEL_VARS.has(name) ? panelVars : document.body.style;
-      if (target.getPropertyValue(property) !== pixels) {
-        target.setProperty(property, pixels);
-        // an instrument the mouse plan keeps off moves with this write: the next relayout measures its inputs again
-        if (movesPlanInputs.has(name)) planInputs = true;
-      }
+      if (target.getPropertyValue(property) !== pixels) { target.setProperty(property, pixels); if (movesPlanInputs.has(name)) planInputs = true; }
     }
-    if (plan) writeMousePlan(plan, { countdown: !!countdown, medal: !!banner?.childElementCount,
-      alert: !!root.querySelector('.cot-alert.show') }, medalWaiting, medalFeedWait);
-    // (the touch countdown's and its rules panel's scales and the top slot's buttons a row, unitless)
+    if (plan) writeMousePlan(plan, { countdown: !!countdown, medal: !!banner?.childElementCount, alert: !!root.querySelector('.cot-alert.show') }, medalWaiting, medalFeedWait);
     const countdownScale = touchCountdownShown ? String(touchPlan?.countdownScale ?? 1)
       : document.body.style.getPropertyValue('--hud-touch-countdown-scale') || '1';
-    if (document.body.style.getPropertyValue('--hud-touch-countdown-scale') !== countdownScale) {
-      document.body.style.setProperty('--hud-touch-countdown-scale', countdownScale);
-    }
+    setBodyVar('--hud-touch-countdown-scale', countdownScale);
     setBodyVar('--hud-touch-rules-scale', String(touchPlan?.rulesScale ?? 1));
-    // the rules panel shows only where its plan found it a place under the sight
     const rulesPanel = root.querySelector<HTMLElement>('.cot-prebattle-rules');
-    const rulesPlaced = !countdown || (plan ? !!(root.querySelector('.cot-alert.show') ? plan.countdownUnderAlert : plan.countdown)?.rules
-      : !!touchPlan?.rulesShown);
-    if (rulesPanel && rulesPanel.classList.contains('unplaced') === rulesPlaced) rulesPanel.classList.toggle('unplaced', !rulesPlaced);
-    const perRow = systemsPerRow ? String(systemsPerRow) : '';
-    if (document.body.style.getPropertyValue('--hud-systems-per-row') !== perRow) {
-      if (perRow) document.body.style.setProperty('--hud-systems-per-row', perRow);
-      else document.body.style.removeProperty('--hud-systems-per-row');
+    const rulesPlaced = !countdown || (plan ? !!(root.querySelector('.cot-alert.show') ? plan.countdownUnderAlert : plan.countdown)?.rules : !!touchPlan?.rulesShown);
+    setElClass(rulesPanel, 'unplaced', !rulesPlaced);
+    const perRow = systemsPerRow ? String(systemsPerRow) : '', rosterPixels = rosterTopRight === null ? '' : `${rosterTopRight}px`, toastRows = String(stack.toastRows);
+    if (batching) {
+      batch.bodyVar('--hud-systems-per-row', perRow, true);
+      batch.bodyVar('--hud-roster-top-right', rosterPixels, true);
+      batch.rootData('toastRows', toastRows);
+      batching = false;
+      finishBatchedRelayout({
+        batch, cache, body: document.body, panelVars, panelVarNames: PANEL_VARS, root, movesPlanInputs,
+        touch, useTransientCache, scopeVisionOpen: visionOpen(),
+        bandsKey: `${width}x${height}|${touch ? 1 : 0}|${Math.round(hints.x)},${Math.round(hints.width)},${Math.round(hints.bottom)}|${sightRiseCap}|${battleSightShift()}`,
+        isPlanDirty: () => planInputs, markPlanDirty: () => { planInputs = true; },
+        yieldRibbon: yieldKillRibbon, seatVision: () => seatScopeVision(width, height, touch),
+        publishFurniture: (useCached) => publishSightFurniture(touch, useCached),
+        publishBands: () => publishBattleBandsNow(width, height, touch, hints, sightRiseCap),
+      });
+      return;
     }
-    const rosterProperty = '--hud-roster-top-right';
-    const rosterPixels = rosterTopRight === null ? '' : `${rosterTopRight}px`;
-    if (document.body.style.getPropertyValue(rosterProperty) !== rosterPixels) {
-      if (rosterPixels) document.body.style.setProperty(rosterProperty, rosterPixels);
-      else document.body.style.removeProperty(rosterProperty);
-    }
-    const toastRows = String(stack.toastRows);
+    const setOptBody = (prop: string, val: string) => {
+      if (document.body.style.getPropertyValue(prop) === val) return;
+      if (val) document.body.style.setProperty(prop, val); else document.body.style.removeProperty(prop);
+    };
+    setOptBody('--hud-systems-per-row', perRow);
+    setOptBody('--hud-roster-top-right', rosterPixels);
     if (root.dataset.toastRows !== toastRows) root.dataset.toastRows = toastRows;
     yieldKillRibbon();
     seatScopeVision(width, height, touch);
+    batch.flush(document.body, panelVars, PANEL_VARS, root, movesPlanInputs);
     publishSightFurniture(touch);
     publishBattleBandsNow(width, height, touch, hints, sightRiseCap);
   }
@@ -2550,7 +2544,7 @@ export function installBattleHudLayout(root: HTMLElement): void {
   window.addEventListener('resize', schedule, { passive: true });
   // (a relayout request may come from anything, the network strip mounting outside the HUD root among them: it is a new
   // plan input too)
-  window.addEventListener('cot-hud-relayout', () => { planInputs = true; scanParts = true; });
+  window.addEventListener('cot-hud-relayout', (e) => { if (!(e as CustomEvent<{ transient?: boolean }>)?.detail?.transient) { planInputs = true; scanParts = true; } });
   window.addEventListener('cot-hud-relayout', schedule);
   // (battle-camera-264) the chase framing raised or lowered the battle sight: the notices replan around its new place
   onBattleSightShift(() => { planInputs = true; schedule(); });

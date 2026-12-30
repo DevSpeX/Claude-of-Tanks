@@ -2,6 +2,7 @@
   "name": "claude-of-tanks",
   "private": true,
   "version": "291.1.0",
+  "main": "desktop/main.cjs",
   "description": "A browser-native Three.js armored combat simulator with plate-level armor, first-party procedural vehicles, destructible battlefields, and persistent multiplayer.",
   "scripts": {
     "agent-docs": "node scripts/run-agent-docs.ts",
@@ -53,6 +54,9 @@
     "build": "VITE_PUBLIC_BUILD=1 vite build && node tools/generate-localized-pages.mjs && node tools/blob-media.mjs rewrite --dir=dist && node tools/strip-nc-assets.mjs && node tools/asset-provenance.mjs --write=dist/asset-provenance.json",
     "prebuild:private": "node tools/timing-gate.mjs && npm run i18n:validate",
     "build:private": "vite build && node tools/generate-localized-pages.mjs && node tools/blob-media.mjs rewrite --dir=dist",
+    "desktop:test": "node desktop/staticServer.selftest.mjs",
+    "desktop:run": "npm run build:private && electron .",
+    "desktop:package": "npm run build:private && electron-builder --win nsis --x64",
     "gen:model-audit": "node tools/model-quality-audit.mjs --check",
     "model:rig": "node tools/model-rig-probe.mjs",
     "gen:checks": "node tools/tank-generation-checks.mjs",
@@ -186,6 +190,8 @@
     "@typescript/native": "npm:typescript@7.0.2",
     "@vercel/routing-utils": "6.6.0",
     "c8": "^12.0.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "esbuild": "0.27.7",
     "gt": "^2.20.1",
     "lightningcss": "1.33.0",
@@ -196,5 +202,62 @@
     "typescript": "npm:@typescript/typescript6@6.0.2",
     "typescript-compiler-api": "npm:typescript@^5.9.3",
     "vite": "^8.1.5"
+  },
+  "build": {
+    "appId": "studio.kevinliu.claudeoftanks.desktop",
+    "productName": "Claude of Tanks",
+    "artifactName": "Claude-of-Tanks-Setup-${version}-${arch}.${ext}",
+    "directories": {
+      "output": "release/desktop"
+    },
+    "asar": true,
+    "files": [
+      "desktop/**/*.cjs",
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "vercel.json",
+        "to": "vercel.json"
+      },
+      {
+        "from": "LICENSE",
+        "to": "licenses/LICENSE"
+      },
+      {
+        "from": "LICENSE-POLICY.md",
+        "to": "licenses/LICENSE-POLICY.md"
+      },
+      {
+        "from": "LICENSES/Proprietary-Content-License.txt",
+        "to": "licenses/Proprietary-Content-License.txt"
+      },
+      {
+        "from": "NOTICE.md",
+        "to": "licenses/NOTICE.md"
+      },
+      {
+        "from": "docs/ATTRIBUTION.md",
+        "to": "licenses/ATTRIBUTION.md"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
   }
 }

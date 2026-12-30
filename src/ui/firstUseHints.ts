@@ -85,8 +85,6 @@ const HINTS: Readonly<Record<HintId, HintDef>> = {
 
 const SEEN_KEY = (id: HintId): string => hintSeenKey(id);
 const TICK_MS = 400;
-/** A hit's or a kill's toast is combat while it is this fresh. */
-const COMBAT_SELECTORS = '.cot-sixth.on,.cot-alert.show,.cot-si-toasthost>:not([hidden])';
 
 interface FirstUseHintsHost {
   // (the bus's listeners take its payloads as the runtime's values: each hook narrows its own)
@@ -116,13 +114,49 @@ export function createFirstUseHints(host: FirstUseHintsHost) {
   let inBattle = false, dead = false, fired = false;
   let battle: ReturnType<typeof currentBattleScope> = null;
   let shown: { id: HintId; revision: string; until: number; tiles: Element[]; vars: Record<string, ActionId> } | null = null;
+  let tutEl: HTMLElement | null = null;
+  let sixthEl: HTMLElement | null = null;
+  let alertEl: HTMLElement | null = null;
+  let toastHostEl: HTMLElement | null = null;
 
+  const isNodeConnected = (node: HTMLElement | null): node is HTMLElement => !!node && node.isConnected !== false;
+  const cachedEl = (current: HTMLElement | null, selector: string): HTMLElement | null => {
+    if (isNodeConnected(current)) return current;
+    if (selector === '.cot-tut' && document.body?.children) {
+      const hosts = document.body.children;
+      for (let i = 0; i < hosts.length; i++) {
+        const host = hosts[i] as HTMLElement;
+        if (host.matches?.('.cot-garage,#cot-icon-sprite,.cot-play')) continue;
+        if (host.matches?.('.cot-tut')) return host;
+      }
+      return null;
+    }
+    return document.querySelector<HTMLElement>(selector);
+  };
   const markSeen = (id: HintId) => { try { localStorage.setItem(SEEN_KEY(id), 'seen'); } catch { /* storage off */ } };
   const visible = (selector: string) => !!document.querySelector<HTMLElement>(selector)?.checkVisibility?.();
-  const blocked = () => !inBattle || dead || host.watched() || host.input.getSettings().showHints === false
-    || document.body.classList.contains('cot-tutorial') || document.body.classList.contains('cot-kc-live')
-    || document.documentElement.hasAttribute('data-cot-scoped') || !!document.querySelector('.cot-tut.is-open');
-  const combat = () => [...document.querySelectorAll<HTMLElement>(COMBAT_SELECTORS)].some((node) => node.checkVisibility?.() !== false);
+  const blocked = () => {
+    if (!inBattle || dead || host.watched() || host.input.getSettings().showHints === false
+      || document.body.classList.contains('cot-tutorial') || document.body.classList.contains('cot-kc-live')
+      || document.documentElement.hasAttribute('data-cot-scoped')) return true;
+    tutEl = cachedEl(tutEl, '.cot-tut');
+    return !!tutEl?.classList.contains('is-open');
+  };
+  const combat = () => {
+    sixthEl = cachedEl(sixthEl, '.cot-sixth');
+    if (sixthEl?.classList.contains('on') && sixthEl.checkVisibility?.() !== false) return true;
+    alertEl = cachedEl(alertEl, '.cot-alert');
+    if (alertEl?.classList.contains('show') && alertEl.checkVisibility?.() !== false) return true;
+    toastHostEl = cachedEl(toastHostEl, '.cot-si-toasthost');
+    if (toastHostEl) {
+      const children = toastHostEl.children;
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i] as HTMLElement;
+        if (!child.hidden && !child.hasAttribute('hidden') && child.checkVisibility?.() !== false) return true;
+      }
+    }
+    return false;
+  };
 
   /** The repair kit's slot as the tray holds it now (a loadout may move it). */
   const repairAction = (): ActionId | null => {
@@ -228,6 +262,7 @@ export function createFirstUseHints(host: FirstUseHintsHost) {
     policy.battleEnd();
     if (timer) { clearInterval(timer); timer = null; }
     if (capabilityCheck) { clearTimeout(capabilityCheck); capabilityCheck = null; }
+    tutEl = null; sixthEl = null; alertEl = null; toastHostEl = null;
   }
 
   return {

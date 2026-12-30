@@ -82,4 +82,16 @@ try {
     assert.equal(authoring.root.getObjectByName(`procShadow_${name}`).castShadow, true);
   }
 } finally { authoring.dispose(); }
+
+const garagePreview = createTank('m1a1_abrams_hc', null, {
+  ...options, staticPreview: true, batchStatic: true, battleDetailLod: false,
+});
+try {
+  assert.ok(garagePreview.root.getObjectByName('articulatedShadowBatch') === undefined,
+    'Garage previews keep shadow proxies unbatched instead of synchronously copying their geometry');
+  for (const name of ['hull', 'turret', 'gun']) {
+    const source = garagePreview.root.getObjectByName(`procShadow_${name}`);
+    if (source) assert.equal(source.castShadow, true, `${name}: Garage preview preserves its shadow`);
+  }
+} finally { garagePreview.dispose(); }
 console.log('articulatedShadowBatchIntegration.selftest: real factory geometry, articulation, wreck/reset and disposal passed');

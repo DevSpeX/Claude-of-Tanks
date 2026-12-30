@@ -269,10 +269,14 @@ export function casterSignatureParts(object: CasterLike, out: Uint32Array): Uint
     h = mix(h, Number.isFinite(g.drawRange.count) ? g.drawRange.count : -1);
     if (g.index) h = mix(h, g.index.version);
     const attributes = g.attributes as Record<string, THREE.BufferAttribute | THREE.InterleavedBufferAttribute>;
-    for (const key in attributes) {
-      const attribute = attributes[key] as THREE.BufferAttribute & { isInstancedBufferAttribute?: boolean };
-      // positions (an in-place rewrite) and every instanced stream (fades, flex, offsets) reach the depth pass
-      if (key === 'position' || attribute.isInstancedBufferAttribute) h = mix(h, attribute.version ?? 0);
+    if (object.isInstancedMesh || (g as { isInstancedBufferGeometry?: boolean }).isInstancedBufferGeometry) {
+      for (const key in attributes) {
+        const attribute = attributes[key] as THREE.BufferAttribute & { isInstancedBufferAttribute?: boolean };
+        // positions (an in-place rewrite) and every instanced stream (fades, flex, offsets) reach the depth pass
+        if (key === 'position' || attribute.isInstancedBufferAttribute) h = mix(h, attribute.version ?? 0);
+      }
+    } else if (attributes.position) {
+      h = mix(h, (attributes.position as THREE.BufferAttribute).version ?? 0);
     }
   }
   out[1] = h;
@@ -744,9 +748,10 @@ export function createShadowStaticCache(): ShadowStaticCache {
       if (promoted.has(o)) continue;
       if (!o.visible) { h = mix(mix(h, o.id), 0x7fff); sh = mix(mix(sh, o.id), 0x7fff); continue; }
       if (isProxy(o)) continue; // derived from its owner and the cascade's frustum
+      const caster = isCaster(o);
       // (a caster's cast flag is structure: one turned off leaves the signatures unread, so no caster step names it)
-      sh = mix(sh, isCaster(o) && !o.castShadow ? ~o.id : o.id);
-      if (isCaster(o) && o.castShadow) {
+      sh = mix(sh, caster && !o.castShadow ? ~o.id : o.id);
+      if (caster && o.castShadow) {
         const sig = casterSignature(o);
         let motionRecord = motion.get(o);
         if (!motionRecord) {

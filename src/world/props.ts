@@ -150,8 +150,8 @@ import {
   appendVehicleFarForm, appendVehicleFarShadow, setVehicleEye, vehicleCasterDepthMaterial, vehicleLodDefaults, vehicleLodHook, VEHICLE_LOD_KEY,
 } from './maps/vehicleFarForm.ts'; // (229) the parked vehicles' far form
 import {
-  boatMudHoles, buildBoatMud, buildBoatMudRims, buildHullWaterRings, buildRunnerTracks, buildSetPieceContacts,
-  buildVehicleContactShadows, vehicleShadowCaster,
+  boatMudHoles, buildBoatMud, buildBoatMudRims, buildHullWaterRings, buildRunnerTracks, buildSandbagShadowProxy,
+  buildSetPieceContacts, buildVehicleContactShadows, vehicleShadowCaster,
 } from './maps/vehicleContactShadow.ts';
 import {
   CART_RELOCATE_MAX_M, CART_SLIDE_MAX_M, PARKED_VEHICLE_CLEARANCE, polygonGap, seatCartsClearSteps, separateParkedVehicles, shapePolygons,
@@ -4897,16 +4897,19 @@ function* propsBuildSteps(
     sandbagbig: {
       cls: 'break', mat: 'burlap', contact: 'ob', collider: true, r: 2.0, h: 1.35, keep: 0.97,
       build: () => buildSandbagStack('sandbagbig'),
+      shadowBuild: () => buildSandbagShadowProxy('sandbagbig'),
       broken: (rng) => buildSandbagHeap('sandbagbig', () => bSandbagBroken(rng).dispose()),
     },
     sandbagsmall: {
       cls: 'break', mat: 'burlap', contact: 'ob', collider: true, r: 1.7, h: 1.05, keep: 0.975,
       build: () => buildSandbagStack('sandbagsmall'),
+      shadowBuild: () => buildSandbagShadowProxy('sandbagsmall'),
       broken: (rng) => buildSandbagHeap('sandbagsmall', () => bSandbagBroken(rng).dispose()),
     },
     sandbagwall: {
       cls: 'break', mat: 'burlap', contact: 'ob', collider: true, r: 1.5, h: 1.0, keep: 0.975,
       build: () => buildSandbagStack('sandbagwall'),
+      shadowBuild: () => buildSandbagShadowProxy('sandbagwall'),
       broken: (rng) => buildSandbagHeap('sandbagwall', () => bSandbagBroken(rng).dispose()),
     },
     // (props census #10) the field works as the map's period and side built them (maps/fieldworksKit.ts): the sandbags,
